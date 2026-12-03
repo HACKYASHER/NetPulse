@@ -1,5 +1,8 @@
 use netpulse_core::{Error, Result};
 pub fn autostart(enabled: bool) -> Result<()> {
+    if netpulse_core::layout::running_portable() {
+        return Ok(());
+    }
     use winreg::{
         RegKey,
         enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},

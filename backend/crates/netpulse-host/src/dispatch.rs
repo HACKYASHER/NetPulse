@@ -8,14 +8,15 @@ fn encode<T: Serialize>(value:T) -> Result<serde_json::Value> {
 }
 async fn dispatch(state: &AppState, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
     ensure_open(&state.closing,method)?;
-    if state.startup_smoke&&matches!(method,"manage_service"|"install_client_update"){return Err(Error::new("VerificationOnly","verification","Обслуживание системы отключено в проверочном сеансе."));}
+    if state.startup_smoke&&matches!(method,"manage_service"|"release_kill_switch"|"install_client_update"){return Err(Error::new("VerificationOnly","verification","Обслуживание системы отключено в проверочном сеансе."));}
     if state.runtime_preparing.load(std::sync::atomic::Ordering::Acquire)&&blocked_during_runtime_change(method){return Err(Error::new("RuntimePreparing","runtime-operation","Дождитесь завершения проверки или обновления ядер."));}
     match method {
         "check_client_update" => encode(check_client_update().await?),
         "download_client_update" => encode(download_client_update(host::State(state), argument(&params,"release")?).await?),
         "install_client_update" => encode(install_client_update(host::State(state), argument(&params,"release")?).await?),
         "bootstrap" => encode(bootstrap(host::State(state)).await?),
-        "connect" => encode(connect(host::State(state), argument::<String>(&params, "id")?).await?),
+        "connect" => encode(connect(host::State(state), argument::<String>(&params, "id")?,
+                                    argument::<Option<bool>>(&params, "protected")?.unwrap_or(false)).await?),
         "disconnect" => encode(disconnect(host::State(state)).await?),
         "log_days" => encode(log_days(host::State(state)).await?),
         "log_page" => encode(log_page(host::State(state),argument::<String>(&params,"day")?,argument::<String>(&params,"category")?,params.get("cursor").and_then(|v|v.as_str()).map(str::to_owned),argument::<String>(&params,"level")?).await?),
@@ -54,7 +55,6 @@ async fn dispatch(state: &AppState, method: &str, params: serde_json::Value) -> 
         "activate_core_bundle" => encode(activate_core_bundle(host::AppHandle, host::State(state), argument::<bool>(&params, "rollback")?).await?),
         "quit_application" => encode(quit_application(host::AppHandle, host::State(state)).await?),
         "start_latency" => encode(start_latency(host::State(state), argument::<Vec<String>>(&params, "ids")?, argument::<String>(&params, "method")?).await?),
-        "start_speed" => encode(start_speed(host::State(state), argument::<netpulse_core::diagnostics::SpeedRequest>(&params, "request")?).await?),
         "current_diagnostic" => encode(current_diagnostic(host::State(state)).await?),
         "diagnostic_status" => encode(diagnostic_status(host::State(state), argument::<String>(&params, "id")?).await?),
         "cancel_diagnostic" => encode(cancel_diagnostic(host::State(state), argument::<String>(&params, "id")?).await?),
@@ -62,13 +62,14 @@ async fn dispatch(state: &AppState, method: &str, params: serde_json::Value) -> 
         "select_profile" => encode(select_profile(host::State(state), argument::<String>(&params, "id")?).await?),
         "install_compatibility_runtime" => encode(install_compatibility_runtime(host::State(state)).await?),
         "manage_service" => encode(manage_service(host::AppHandle, host::State(state), argument::<bool>(&params, "install")?, argument::<Option<bool>>(&params, "upgrade")?, argument::<Option<bool>>(&params, "repair")?).await?),
+        "release_kill_switch" => encode(release_kill_switch(host::State(state)).await?),
         "read_application_catalog" => encode(read_application_catalog(host::State(state)).await?),
         "save_application_catalog" => encode(save_application_catalog(host::State(state), argument::<Vec<inventory::Application>>(&params, "applications")?).await?),
         "scan_applications" => encode(scan_applications().await?),
         "application_icon" => encode(application_icon(argument::<String>(&params, "path")?).await?),
         "choose_exe" => encode(choose_exe(argument(&params,"path")?).await?),
         "public_ip" => encode(public_ip(host::State(state)).await?),
-        "public_ips" => encode(public_ips(host::State(state)).await?),
+        "public_ips" => encode(public_ips(host::State(state), params.get("include_direct").map(|_| argument::<bool>(&params, "include_direct")).transpose()?.unwrap_or(true)).await?),
         "install_engine" => encode(install_engine(host::State(state)).await?),
         "clear_logs" => encode(clear_logs(host::State(state)).await?),
         "clear_file_logs" => encode(clear_file_logs(host::State(state)).await?),
@@ -80,7 +81,7 @@ async fn dispatch(state: &AppState, method: &str, params: serde_json::Value) -> 
         "open_log_folder" => encode(actions::open_log_folder(host::State(state)).await?),
         "start_mtu_tuning" => encode(actions::start_mtu_tuning(host::State(state),serde_json::from_value(params).map_err(|_| Error::new("InvalidArgument","mtu-tuning","Invalid MTU request"))?).await?),
         "start_mtu" => encode(actions::start_mtu(host::State(state), argument::<String>(&params, "target")?).await?),
-        "start_best_server" => encode(actions::start_best_server(host::State(state), argument::<u8>(&params, "samples")?).await?),
+        "start_best_server" => encode(actions::start_best_server(host::State(state), argument::<u8>(&params, "samples")?, params.get("subscription_id").map(|_| argument::<Option<String>>(&params, "subscription_id")).transpose()?.flatten()).await?),
         _ => Err(Error::new("UnknownCommand", "ipc", "Unsupported command")),
     }
 }

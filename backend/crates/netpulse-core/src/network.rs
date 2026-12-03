@@ -95,6 +95,13 @@ enum ManagedEngine {
     #[cfg(windows)]
     Service(crate::service::ServiceEngine),
 }
+
+#[cfg(windows)]
+enum ProtectedReplacementError {
+    Start(Error),
+    Verify(Error),
+}
+
 impl ManagedEngine {
     fn pid(&self) -> u32 {
         match self {
@@ -335,12 +342,37 @@ impl NetworkCore {
         self.store.save_preferences(&p)
     }
     pub fn connect(&mut self, id: &str) -> Result<Snapshot> {
+        self.connect_profile(id, false)
+    }
+
+    pub fn connect_protected(&mut self, id: &str) -> Result<Snapshot> {
+        self.connect_profile(id, true)
+    }
+
+    pub fn protected_connection(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(ManagedEngine::Service(engine)) = self.engine.as_ref() {
+            return engine.is_protected();
+        }
+        false
+    }
+
+    fn connect_profile(&mut self, id: &str, protected: bool) -> Result<Snapshot> {
         let previous = self.active.clone();
         let applied = self.prefs.clone();
         let next = self.store.profile(id)?;
         let mut prefs = self.store.preferences()?.normalized();
         prefs.selected_profile = Some(id.into());
-        self.connect_with(next, &prefs)?;
+        #[cfg(windows)]
+        if self.protected_connection() && !protected {
+            if let Some(previous) = previous {
+                if previous.id != next.id {
+                    self.switch_protected(previous, next, &applied, &prefs)?;
+                }
+                return Ok(self.snapshot());
+            }
+        }
+        self.connect_with_protection(next, &prefs, protected)?;
         if let Err(e) = self.store.save_preferences(&prefs) {
             let _ = self.disconnect();
             if let Some(previous) = previous {
@@ -349,6 +381,117 @@ impl NetworkCore {
             return Err(e);
         }
         Ok(self.snapshot())
+    }
+
+    #[cfg(windows)]
+    fn switch_protected(
+        &mut self,
+        previous: Profile,
+        next: Profile,
+        applied: &Preferences,
+        saved: &Preferences,
+    ) -> Result<()> {
+        self.transition(ConnectionState::Switching);
+        self.error = None;
+        // Carry over the running routing policy and its existing Windows proxy lease.
+        let mut next_applied = applied.clone();
+        next_applied.selected_profile.clone_from(&saved.selected_profile);
+        match self.replace_protected_runtime(&next, &next_applied) {
+            Ok(()) => (),
+            Err(ProtectedReplacementError::Start(error)) => {
+                if self.protected_session_ready().unwrap_or(false) {
+                    self.transition(ConnectionState::Connected);
+                    self.log_error(&error);
+                    return Err(error);
+                }
+                return Err(self.fail_protected_switch(&error));
+            }
+            Err(ProtectedReplacementError::Verify(error)) => {
+                return Err(self.restore_protected_runtime(&previous, applied, &error));
+            }
+        }
+        match self.store.save_preferences(saved) {
+            Ok(()) => {
+                self.active = Some(next);
+                self.prefs = next_applied;
+                self.transition(ConnectionState::Connected);
+                Ok(())
+            }
+            Err(error) => Err(self.restore_protected_runtime(&previous, applied, &error)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn replace_protected_runtime(
+        &mut self,
+        profile: &Profile,
+        prefs: &Preferences,
+    ) -> std::result::Result<(), ProtectedReplacementError> {
+        use ProtectedReplacementError::{Start, Verify};
+        let port = free_port().map_err(Start)?;
+        let a = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+        let b = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+        let mut plan = RuntimePlan::new(
+            &self.engine_path, profile, prefs, port, &a, &b,
+            [free_port().map_err(Start)?, free_port().map_err(Start)?],
+        ).map_err(Start)?;
+        plan.protect_dns(profile, prefs).map_err(Start)?;
+        let connection_monitor = crate::connection_monitor::Monitor::new(port, a.clone()).map_err(Start)?;
+        let Some(ManagedEngine::Service(engine)) = self.engine.as_mut() else {
+            return Err(Start(Error::new("LeaseMismatch", "kill-switch-replace", "Защищённый сеанс завершился")));
+        };
+        engine.replace(&self.engine_path, profile, prefs, port, &plan, &a, &b).map_err(Start)?;
+        // A new lease is live. If its probe fails, the caller can replace that
+        // lease with the previous profile while the persistent block remains.
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(Verify(Error::new("LeaseMismatch", "kill-switch-replace", "Защищённый сеанс завершился")));
+        };
+        let elapsed = self.probe_started_runtime(engine, profile, prefs, &plan, &b).map_err(Verify)?;
+        if !self.protected_session_ready().map_err(Verify)? {
+            return Err(Verify(Error::new("TunNotReady", "kill-switch-replace", "Защищённое подключение изменилось при проверке")));
+        }
+        self.install_runtime_monitor(connection_monitor, port, &plan, a, b, elapsed);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn protected_session_ready(&mut self) -> Result<bool> {
+        match self.engine.as_mut() {
+            Some(ManagedEngine::Service(engine)) => engine.protected_session_ready(),
+            _ => Ok(false),
+        }
+    }
+
+    #[cfg(windows)]
+    fn restore_protected_runtime(&mut self, previous: &Profile, prefs: &Preferences, error: &Error) -> Error {
+        match self.replace_protected_runtime(previous, prefs) {
+            Ok(()) => {
+                self.transition(ConnectionState::Connected);
+                self.log_error(error);
+                error.clone()
+            }
+            Err(ProtectedReplacementError::Start(rollback) | ProtectedReplacementError::Verify(rollback)) => {
+                self.log_error(&rollback);
+                self.fail_protected_switch(error)
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn fail_protected_switch(&mut self, cause: &Error) -> Error {
+        self.log_error(cause);
+        // Stop an unverified runtime even if restoring Windows proxy fails.
+        if let Some(engine) = self.engine.as_mut()
+            && let Err(error) = engine.stop()
+        {
+            self.log_error(&error);
+        }
+        let _ = self.stop_current_connection();
+        self.transition(ConnectionState::Error);
+        let error = Error::new("ProtectedSwitchInterrupted", "kill-switch-replace",
+            "Не удалось подтвердить защищённое подключение. Блокировка Kill Switch не снималась. Проверьте состояние службы TUN в настройках.");
+        self.log_error(&error);
+        error
     }
     /// Change only the owned runtime for a diagnostic. Candidate MTUs must never
     /// become saved preferences; a crash therefore keeps the user's real MTU.
@@ -421,13 +564,30 @@ impl NetworkCore {
         Ok(())
     }
     fn connect_with(&mut self, next: Profile, prefs: &Preferences) -> Result<()> {
+        self.connect_with_protection(next, prefs, false)
+    }
+
+    fn connect_with_protection(&mut self, next: Profile, prefs: &Preferences, protected: bool) -> Result<()> {
+        if self.protected_connection() || (protected && (self.engine.is_some() || self.proxy.is_some())) {
+            return Err(Error::new(
+                "ProtectedConnectionInUse", "kill-switch-start",
+                "Завершите текущее подключение перед сменой режима Kill Switch или сервера.",
+            ));
+        }
+        if protected {
+            #[cfg(windows)]
+            crate::kill_switch::FullTunProtection::validate_preferences(prefs)?;
+            #[cfg(not(windows))]
+            return Err(Error::new("PlatformUnsupported", "kill-switch-start", "Windows TUN service is required"));
+        }
         let previous = self.active.clone();
         let old_prefs = self.prefs.clone();
-        self.transition(if previous.is_some() {
+        let starting_state = if previous.is_some() {
             ConnectionState::Switching
         } else {
             ConnectionState::Validating
-        });
+        };
+        self.transition(starting_state);
         self.error = None;
         let result = (|| {
             // RuntimePlan::validate verifies both pinned executables and config.
@@ -440,7 +600,7 @@ impl NetworkCore {
             if prefs.effective_tun() {
                 crate::service::ensure_started()?;
                 if crate::service::status()?.version!=env!("CARGO_PKG_VERSION") {
-                    return Err(Error::new("ServiceUpgradeRequired","tun-prepare","Обновите службу TUN в разделе Сеть → Служба TUN (UAC). Текущее подключение сохранено."));
+                    return Err(Error::new("ServiceUpgradeRequired","tun-prepare","Обновите службу TUN в разделе Настройки → Служба TUN (UAC). Текущее подключение сохранено."));
                 }
             }
             #[cfg(not(windows))]
@@ -464,6 +624,12 @@ impl NetworkCore {
                 &b,
                 [probe_port, free_port()?],
             )?;
+            #[cfg(windows)]
+            let plan = {
+                let mut plan = plan;
+                if protected { plan.protect_dns(&next, prefs)?; }
+                plan
+            };
             plan.validate(&self.engine_path)?;
             if self.engine.is_none() || prefs.proxy_port != self.prefs.proxy_port {
                 std::net::TcpListener::bind(("127.0.0.1",prefs.proxy_port)).map_err(|_|Error::new(
@@ -473,8 +639,10 @@ impl NetworkCore {
             if previous.is_some() && self.engine.is_some() {
                 self.preflight(&next, prefs)?;
             }
-            self.disconnect()?;
-            self.start(next, prefs, port, a, b, &plan)
+            if self.engine.is_some() || self.proxy.is_some() {
+                self.stop_current_connection()?;
+            }
+            self.start(next, prefs, port, a, b, &plan, protected)
         })();
         if let Err(e) = result {
             if self.engine.is_none()
@@ -494,7 +662,7 @@ impl NetworkCore {
                         &b,
                         [probe_port, free_port()?],
                     )?;
-                    self.start(old, &old_prefs, port, a, b, &plan)
+                    self.start(old, &old_prefs, port, a, b, &plan, false)
                 })();
                 if let Err(rollback) = rollback {
                     let _ = self.store.log(
@@ -553,7 +721,7 @@ impl NetworkCore {
         let certificate = None;
         #[cfg(test)]
         let certificate = self.probe_certificate.as_ref();
-        let checked = probe(plan.probe_port, &secret, &prefs.probe_url, certificate);
+        let checked = probe(plan.probe_port, &secret, &prefs.probe_url, certificate, Duration::from_secs(12));
         if checked.is_err() {
             self.log_start_diagnostic(&candidate.diagnostic(&plan));
         }
@@ -570,6 +738,7 @@ impl NetworkCore {
         a: String,
         b: String,
         plan: &RuntimePlan,
+        protected: bool,
     ) -> Result<()> {
         self.transition(ConnectionState::Connecting);
         let mut engine = if prefs.effective_tun() {
@@ -583,6 +752,7 @@ impl NetworkCore {
                     [plan.probe_port, plan.direct_probe_port],
                     &a,
                     &b,
+                    protected,
                 )?)
             }
             #[cfg(not(windows))]
@@ -596,18 +766,7 @@ impl NetworkCore {
         } else {
             ManagedEngine::Local(Box::new(plan.start(&self.engine_path)?))
         };
-        #[cfg(not(test))]
-        let certificate = None;
-        #[cfg(test)]
-        let certificate = self.probe_certificate.as_ref();
-        let elapsed =
-            probe(plan.probe_port, &b, &prefs.probe_url, certificate).map_err(|mut error| {
-                self.log_start_diagnostic(&engine.diagnostic(plan));
-                if profile.outbound["type"]=="vless" && profile.outbound["tls"]["reality"]["enabled"]==true && prefs.transport_engine=="sing-box" {
-                    error.message="Не прошла HTTPS-проверка VLESS REALITY через sing-box. Попробуйте ядро «Авто» или Xray; подробности доступны в журнале ядра.".into();
-                }
-                error
-            })?;
+        let elapsed = self.probe_started_runtime(&engine, &profile, prefs, plan, &b)?;
         if !engine.alive()? {
             return Err(Error::new(
                 "EngineExited",
@@ -626,17 +785,51 @@ impl NetworkCore {
             None
         };
         self.proxy = proxy;
-        self.connection_monitor = Some(connection_monitor);
         self.engine = Some(engine);
         self.active = Some(profile);
         self.prefs = prefs.clone();
+        self.install_runtime_monitor(connection_monitor, port, plan, Zeroizing::new(a), Zeroizing::new(b), elapsed);
+        self.transition(ConnectionState::Connected);
+        Ok(())
+    }
+
+    fn probe_started_runtime(
+        &self,
+        engine: &ManagedEngine,
+        profile: &Profile,
+        prefs: &Preferences,
+        plan: &RuntimePlan,
+        secret: &str,
+    ) -> Result<u64> {
+        #[cfg(not(test))]
+        let certificate = None;
+        #[cfg(test)]
+        let certificate = self.probe_certificate.as_ref();
+        probe(plan.probe_port, secret, &prefs.probe_url, certificate, Duration::from_secs(12)).map_err(|mut error| {
+            self.log_start_diagnostic(&engine.diagnostic(plan));
+            if profile.outbound["type"]=="vless" && profile.outbound["tls"]["reality"]["enabled"]==true && prefs.transport_engine=="sing-box" {
+                error.message="Не прошла HTTPS-проверка VLESS REALITY через sing-box. Попробуйте ядро «Авто» или Xray; подробности доступны в журнале ядра.".into();
+            }
+            error
+        })
+    }
+
+    fn install_runtime_monitor(
+        &mut self,
+        connection_monitor: crate::connection_monitor::Monitor,
+        port: u16,
+        plan: &RuntimePlan,
+        api_secret: Zeroizing<String>,
+        proxy_secret: Zeroizing<String>,
+        elapsed: u64,
+    ) {
+        self.connection_monitor = Some(connection_monitor);
         self.api_port = port;
         self.probe_port = plan.probe_port;
         self.direct_probe_port = plan.direct_probe_port;
-        self.api_secret = Zeroizing::new(a);
-        self.proxy_secret = Zeroizing::new(b);
+        self.api_secret = api_secret;
+        self.proxy_secret = proxy_secret;
         self.probe_ms = Some(elapsed);
-        self.transition(ConnectionState::Connected);
         let _ = self.store.log(
             "INFO",
             "Core",
@@ -665,10 +858,18 @@ impl NetworkCore {
             "Connected",
             "Selected outbound HTTPS probe succeeded; runtime is ready",
         );
-        Ok(())
     }
     pub fn disconnect(&mut self) -> Result<Snapshot> {
+        if self.engine.is_none() && self.proxy.is_none() && self.state == ConnectionState::Disconnected {
+            return Ok(self.snapshot());
+        }
         self.transition(ConnectionState::Disconnecting);
+        self.stop_current_connection()?;
+        self.transition(ConnectionState::Disconnected);
+        Ok(self.snapshot())
+    }
+
+    fn stop_current_connection(&mut self) -> Result<()> {
         let mut failure = None;
         // Keep the recovery lease until Windows confirms restoration. A transient
         // WinINET failure must not strand the user on a stopped local proxy.
@@ -746,7 +947,6 @@ impl NetworkCore {
         self.connection_monitor = None;
         self.metrics_error = None;
         self.error = None;
-        self.transition(ConnectionState::Disconnected);
         if let Some(e) = failure {
             // Another proxy client's settings are deliberately preserved. This
             // is not a failed VPN disconnect and must not trigger reconnect.
@@ -754,7 +954,7 @@ impl NetworkCore {
                 .store
                 .log("WARNING", "Connection", &e.stage, &e.code, &e.message);
         }
-        Ok(self.snapshot())
+        Ok(())
     }
     pub fn set_profile_transport(
         &mut self,
@@ -1038,11 +1238,48 @@ fn prefs_network_equal(a: &Preferences, b: &Preferences) -> bool {
 pub struct PublicIps {
     pub vpn: Option<String>,
     pub direct: Option<String>,
+    pub vpn_location: Option<IpLocation>,
+    pub direct_location: Option<IpLocation>,
     pub vpn_error: Option<Error>,
     pub direct_error: Option<Error>,
 }
-pub fn public_ips(route: crate::diagnostics::DiagnosticRoute) -> PublicIps {
-    fn fetch(port: Option<u16>, password: &str) -> Result<String> {
+#[derive(serde::Serialize)]
+pub struct IpLocation {
+    country: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    timezone: Option<String>,
+    organization: Option<String>,
+    asn: Option<String>,
+    accuracy_km: Option<u32>,
+}
+
+fn parse_ip_location(raw: &str) -> Option<(String, IpLocation)> {
+    let response: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if response["error"] == true {
+        return None;
+    }
+    let ip = response["ip"].as_str()?.parse::<std::net::IpAddr>().ok()?;
+    let field = |key: &str| {
+        let value = response[key].as_str()?.trim();
+        (!value.is_empty() && value.len() <= 160 && !value.chars().any(char::is_control))
+            .then(|| value.to_owned())
+    };
+    Some((ip.to_string(), IpLocation {
+        country: field("country"),
+        region: field("region"),
+        city: field("city"),
+        timezone: field("timezone"),
+        organization: field("organization_name").filter(|name| !name.eq_ignore_ascii_case("unknown")),
+        asn: response["asn"].as_u64().and_then(|asn| u32::try_from(asn).ok())
+            .filter(|asn| *asn != 0 && *asn != 64512).map(|asn| format!("AS{asn}")),
+        accuracy_km: response["accuracy"].as_u64().and_then(|km| u32::try_from(km).ok())
+            .filter(|km| (1..=20000).contains(km)),
+    }))
+}
+
+pub fn public_ips(route: crate::diagnostics::DiagnosticRoute, include_direct: bool) -> PublicIps {
+    fn fetch(port: Option<u16>, password: &str) -> Result<(String, Option<IpLocation>)> {
         let mut builder = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
@@ -1054,9 +1291,22 @@ pub fn public_ips(route: crate::diagnostics::DiagnosticRoute) -> PublicIps {
                     .basic_auth("netpulse", password),
             );
         }
-        let response = builder
+        let client = builder
             .build()
-            .map_err(|_| Error::new("TlsError", "public-ip", "Не удалось создать TLS клиент"))?
+            .map_err(|_| Error::new("TlsError", "public-ip", "Не удалось создать TLS клиент"))?;
+        if let Ok(response) = client.get("https://get.geojs.io/v1/ip/geo.json").timeout(Duration::from_secs(4)).send()
+            && response.status().is_success()
+        {
+            const LIMIT: u64 = 8192;
+            let mut raw = String::new();
+            if response.take(LIMIT + 1).read_to_string(&mut raw).is_ok()
+                && raw.len() as u64 <= LIMIT
+                && let Some((ip, location)) = parse_ip_location(&raw)
+            {
+                return Ok((ip, Some(location)));
+            }
+        }
+        let response = client
             .get("https://api.ipify.org")
             .send()
             .map_err(|_| {
@@ -1080,7 +1330,7 @@ pub fn public_ips(route: crate::diagnostics::DiagnosticRoute) -> PublicIps {
             .map_err(|e| Error::io("public-ip", e))?;
         text.trim()
             .parse::<std::net::IpAddr>()
-            .map(|p| p.to_string())
+            .map(|p| (p.to_string(), None))
             .map_err(|_| {
                 Error::new(
                     "PublicIpInvalid",
@@ -1089,16 +1339,23 @@ pub fn public_ips(route: crate::diagnostics::DiagnosticRoute) -> PublicIps {
                 )
             })
     }
-    let (direct,vpn)=std::thread::scope(|scope| {
-        let direct=scope.spawn(||fetch(route.direct_port,&route.password));
-        let vpn=route.vpn_port.map(|port|fetch(Some(port),&route.password));
-        (direct.join().unwrap_or_else(|_|Err(Error::new("PublicIpFailed","public-ip","Direct IP check failed"))),vpn)
+    let (direct, vpn) = std::thread::scope(|scope| {
+        let direct = include_direct.then(|| scope.spawn(|| fetch(route.direct_port, &route.password)));
+        let vpn = route.vpn_port.map(|port| fetch(Some(port), &route.password));
+        let direct = direct.map(|worker| worker.join().unwrap_or_else(|_| {
+            Err(Error::new("PublicIpFailed", "public-ip", "Direct IP check failed"))
+        }));
+        (direct, vpn)
     });
+    let split = |result| match result {
+        Some(Ok((ip, location))) => (Some(ip), location, None),
+        Some(Err(error)) => (None, None, Some(error)),
+        None => (None, None, None),
+    };
+    let (vpn, vpn_location, vpn_error) = split(vpn);
+    let (direct, direct_location, direct_error) = split(direct);
     PublicIps {
-        direct: direct.as_ref().ok().cloned(),
-        direct_error: direct.err(),
-        vpn: vpn.as_ref().and_then(|r| r.as_ref().ok().cloned()),
-        vpn_error: vpn.and_then(Result::err),
+        vpn, direct, vpn_location, direct_location, vpn_error, direct_error,
     }
 }
 fn free_port() -> Result<u16> {
@@ -1107,6 +1364,32 @@ fn free_port() -> Result<u16> {
         .local_addr()
         .map_err(|e| Error::io("api-port", e))?
         .port())
+}
+#[cfg(test)]
+mod public_ip_tests {
+    use super::*;
+
+    #[test]
+    fn location_uses_only_valid_ip_and_display_fields() {
+        let response = r#"{"ip":"2001:db8::2","country":"Finland","city":"Helsinki","region":"Uusimaa","organization_name":"Example","asn":64500,"timezone":"Europe/Helsinki","accuracy":100,"latitude":"60.1"}"#;
+        let (ip, location) = parse_ip_location(response).unwrap();
+        assert_eq!(ip, "2001:db8::2");
+        assert_eq!(location.city.as_deref(), Some("Helsinki"));
+        assert_eq!(location.asn.as_deref(), Some("AS64500"));
+        assert_eq!(location.accuracy_km, Some(100));
+        assert!(serde_json::to_value(location).unwrap().get("latitude").is_none());
+        assert!(parse_ip_location(r#"{"ip":"invalid","city":"Helsinki"}"#).is_none());
+        assert!(parse_ip_location(r#"{"error":true,"ip":"203.0.113.1"}"#).is_none());
+    }
+
+    #[test]
+    fn vpn_only_query_without_a_vpn_does_not_make_a_direct_request() {
+        let result = public_ips(crate::diagnostics::DiagnosticRoute {
+            direct_port: None, vpn_port: None, password: Zeroizing::new(String::new()), engine_pid: None
+        }, false);
+        assert!(result.vpn.is_none() && result.direct.is_none());
+        assert!(result.vpn_error.is_none() && result.direct_error.is_none());
+    }
 }
 pub fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     cached_client(timeout,false)
@@ -1146,11 +1429,12 @@ fn cached_client(timeout:Duration,gzip:bool)->Result<reqwest::blocking::Client>{
     let mut saved=clients.lock().map_err(|_|Error::new("HttpClientUnavailable","http-client","HTTP client cache unavailable"))?;
     Ok(saved.entry((timeout,gzip)).or_insert(client).clone())
 }
-fn probe(
+pub(crate) fn probe(
     port: u16,
     password: &str,
     url: &str,
     certificate: Option<&reqwest::Certificate>,
+    timeout: Duration,
 ) -> Result<u64> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
         .map_err(|_| Error::new("ProxyError", "connection-probe", "Invalid local endpoint"))?
@@ -1158,7 +1442,7 @@ fn probe(
     let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .proxy(proxy)
-        .timeout(Duration::from_secs(12))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(cert) = certificate {
         builder = builder.add_root_certificate(cert.clone());
@@ -1631,6 +1915,7 @@ mod tests {
         uris.push(format!(
             "hysteria2://fixture@example.org:443/?sni=example.org&fm={fm}"
         ));
+        uris.push("hy2://fixture@example.org:443,2000-2100/?obfs=gecko&obfs-password=fixture".into());
         uris.push(format!("vless://15bc786a-b01b-4a8a-962e-cb52e089e500@example.org:443?encryption=none&type=grpc&serviceName=fixture_grpc&mode=gun&security=reality&sni=example.org&fp=firefox&pbk={key}&sid=0123456789abcdef"));
         for uri in uris {
             let p = crate::imports::parse_uri(&uri).unwrap();

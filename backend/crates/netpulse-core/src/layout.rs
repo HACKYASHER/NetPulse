@@ -3,6 +3,17 @@ use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
+pub fn is_portable(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join("portable.flag")).is_ok_and(|info| info.is_file())
+}
+
+pub fn running_portable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(is_portable))
+        .unwrap_or(false)
+}
+
 pub fn normal_directory(path: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     // Inspect ancestors from the volume down: querying a descendant first can

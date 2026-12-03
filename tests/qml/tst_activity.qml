@@ -51,6 +51,7 @@ Item {
         function init() {
             harness.width=1000
             activity.follow=false
+            activity.liveUpdates=false
             activity.requestGeneration++
             activity.displayedSource=""
             activity.events=[]
@@ -66,7 +67,7 @@ Item {
             for(var width of [720,1000,1400]) {
                 harness.width=width
                 wait(30)
-                for(var name of ["logCategory","logDay","logRefresh","logFolder","runtimeLogLevel","logLatest","logCopy"]) {
+                for(var name of ["logCategory","logDay","logRefresh","logPause","logFolder","runtimeLogLevel","logLatest","logCopy"]) {
                     var control=findChild(activity,name),point=control.mapToItem(activity,0,0)
                     verify(point.x>=-1&&point.x+control.width<=activity.width+1,name+" clipped at "+width)
                 }
@@ -106,6 +107,100 @@ Item {
             verify(harness.latest("save_preferences")==="")
             activity.levelFilter="ALL"
         }
+        function test_levelFilterOnlyAppliesToMain() {
+            activity.selectCategory(0)
+            var filter = findChild(activity, "runtimeLogLevel")
+            verify(filter.visible)
+            compare(harness.requests[harness.latest("log_page")].params.level, "ALL")
+            filter.currentIndex = 5
+            filter.activated(5)
+            compare(harness.requests[harness.latest("log_page")].params.level, "ERROR")
+
+            for (var index = 1; index <= 4; ++index) {
+                activity.selectCategory(index)
+                verify(!filter.visible)
+                var request = harness.requests[harness.latest("log_page")]
+                compare(request.params.category, activity.categories[index])
+                compare(request.params.level, "ALL")
+            }
+            activity.selectCategory(5)
+            verify(!filter.visible)
+            harness.requests[harness.latest("logs")].callback([
+                {id: "two", level: "ERROR", message: "An error"},
+                {id: "one", level: "INFO", message: "Information"}
+            ])
+            compare(activity.events.length, 2)
+            activity.selectCategory(0)
+            verify(filter.visible)
+            compare(harness.requests[harness.latest("log_page")].params.level, "ERROR")
+        }
+        function test_pauseIsIndependentOfFollowingAndManualRefresh() {
+            activity.selectCategory(0)
+            harness.requests[harness.latest("log_page")].callback({text: lines(1, 150), next: null})
+            var console = findChild(activity, "activityConsole")
+            var viewport = findChild(console, "logViewport")
+            tryVerify(function() { return viewport.contentHeight - viewport.height > 160 })
+            wait(30)
+            viewport.contentY = 160
+
+            var pause = findChild(activity, "logPause")
+            var timer = findChild(activity, "logUpdateTimer")
+            var oldInterval = timer.interval
+            try {
+                timer.interval = 35
+                compare(pause.text, "Resume")
+                mouseClick(pause)
+                var initialUpdate = harness.latest("log_days")
+                verify(initialUpdate.length > 0)
+                harness.requests[initialUpdate].callback(["2026-11-04"])
+                tryVerify(function() { return !!activity.readRequestId && activity.readRequestMethod === "log_page" })
+                harness.requests[harness.latest("log_page")].callback({text: lines(150, 151), next: null})
+
+                tryVerify(function() { return harness.latest("log_days") !== initialUpdate })
+                var automaticUpdate = harness.latest("log_days")
+                harness.requests[automaticUpdate].callback(["2026-11-04"])
+                tryVerify(function() { return !!activity.readRequestId && activity.readRequestMethod === "log_page" })
+                harness.requests[harness.latest("log_page")].callback({text: lines(151, 152), next: null})
+                compare(activity.events.length, 152)
+                compare(activity.follow, false)
+                tryCompare(viewport, "contentY", 160)
+
+                mouseClick(pause)
+                compare(activity.liveUpdates, false)
+                compare(timer.running, false)
+                wait(120)
+                compare(harness.latest("log_days"), automaticUpdate)
+                mouseClick(findChild(activity, "logRefresh"))
+                verify(harness.latest("log_days") !== automaticUpdate)
+            } finally {
+                activity.liveUpdates = false
+                timer.interval = oldInterval
+            }
+        }
+        function test_compactAndLegacyLogRowsCanBeReadTogether() {
+            var rows = activity.parseRows(lines(1,1) + "\n" + JSON.stringify({
+                i:"2", t:60, l:"WARNING", s:"Core", g:"runtime", c:"Notice", m:"compact entry"
+            }))
+            compare(rows.length, 2)
+            compare(rows[0].id, "1")
+            compare(rows[1].id, "2")
+            compare(rows[1].timestamp, 60)
+            compare(rows[1].level, "WARNING")
+            compare(rows[1].message, "compact entry")
+        }
+        function test_categoryChangeBeforeDatesAreKnown() {
+            activity.days = []
+            activity.discover()
+            var discovery = harness.latest("log_days")
+            activity.selectCategory(1)
+            compare(harness.latest("log_days"), discovery)
+            verify(!harness.latest("log_page"))
+            harness.requests[discovery].callback(["2026-11-04"])
+            tryVerify(function() {return !!harness.latest("log_page")})
+            var request = harness.requests[harness.latest("log_page")]
+            compare(request.params.day, "2026-11-04")
+            compare(request.params.category, "core")
+        }
         function row(id) {return {id:String(id),level:"INFO",message:"entry "+id}}
         function lines(from,to) {
             var rows=[]
@@ -119,7 +214,7 @@ Item {
             wait(30)
             var console=findChild(activity,"activityConsole"),viewport=findChild(console,"logViewport"),text=findChild(console,"logConsole")
             activity.follow=false
-            viewport.contentY=150
+            viewport.contentY=Math.min(150, viewport.contentHeight-viewport.height)
             text.select(3,15)
             var selected=text.selectedText, oldY=viewport.contentY,oldHeight=viewport.contentHeight
             activity.loadOlder()

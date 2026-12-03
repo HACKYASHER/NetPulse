@@ -54,6 +54,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub mod routes;
 #[cfg(windows)]
 pub mod service;
+#[cfg(windows)]
+pub mod wfp;
+#[cfg(windows)]
+pub mod kill_switch;
 
 mod app_rules;
 pub mod audit;

@@ -215,7 +215,7 @@ pub async fn start_mtu(state: host::State<'_, AppState>, target: String) -> Resu
             value["current_mtu"]=serde_json::json!(prefs.mtu);
             if let Ok(c) = core.lock() {
                 if cancel.load(Ordering::SeqCst){return Err(Error::new("Cancelled","mtu","Проверка отменена"));}
-                let _=c.store.add_measurement("mtu",&value);
+                c.store.log_measurement(&value);
                 let _ = c.store.log("INFO", "Diagnostics", "mtu", "Completed", "Adapter, DF path and tunnel health analysis completed; recommendations are estimates");
             }
             jobs.append(&id, value);
@@ -241,13 +241,17 @@ fn begin_selection(
     closing:Arc<std::sync::atomic::AtomicBool>,
     samples: u8,
     force_reconnect: bool,
+    subscription_id: Option<String>,
 ) -> Result<String> {
     let generation=jobs.generation();
     let (profiles, prefs, path, expected) = {
         let mut c = core
             .lock()
             .map_err(|_| Error::new("CoreUnavailable", "selection", "Core unavailable"))?;
-        let summaries = c.store.profiles()?;
+        let mut summaries = c.store.profiles()?;
+        if let Some(id) = &subscription_id {
+            summaries.retain(|profile| profile.subscription_id.as_ref() == Some(id));
+        }
         ensure_open(&closing,"start_best_server")?;
         if preparing.load(Ordering::Acquire){return Err(Error::new("RuntimePreparing","selection","Дождитесь завершения операции с ядрами."));}
         if summaries.is_empty() || summaries.len() > 2000 {
@@ -309,7 +313,7 @@ fn begin_selection(
                             let value = serde_json::to_value(&result).unwrap_or_default();
                             if let Ok(c) = core.lock() {
                                 if cancel.load(Ordering::SeqCst){break;}
-                                let _ = c.store.add_measurement("latency", &value);
+                                let _ = c.store.record_profile_latency(&value);
                                 let _ = c.store.log(
                                     "INFO",
                                     "Selection",
@@ -412,7 +416,7 @@ fn begin_selection(
     });
     Ok(returned)
 }
-pub async fn start_best_server(state: host::State<'_, AppState>, samples: u8) -> Result<String> {
+pub async fn start_best_server(state: host::State<'_, AppState>, samples: u8, subscription_id: Option<String>) -> Result<String> {
     if !(5..=15).contains(&samples) {
         return Err(Error::new(
             "SelectionSamples",
@@ -426,7 +430,7 @@ pub async fn start_best_server(state: host::State<'_, AppState>, samples: u8) ->
     let jobs = state.diagnostics.clone();
     let preparing=state.runtime_preparing.clone();
     let closing=state.closing.clone();
-    selection_start_worker(move || begin_selection(core, jobs, preparing, closing, samples, false)).await
+    selection_start_worker(move || begin_selection(core, jobs, preparing, closing, samples, false, subscription_id)).await
 }
 async fn selection_start_worker(
     f: impl FnOnce() -> Result<String> + Send + 'static,
@@ -459,6 +463,7 @@ pub fn selection_monitor(
                 let snapshot = c.snapshot();
                 if !prefs.auto_failover
                     || snapshot.engine_pid.is_none()
+                    || c.protected_connection()
                     || jobs.active().ok().flatten().is_some()
                 {
                     failures = 0;
@@ -509,7 +514,7 @@ pub fn selection_monitor(
             }
             if failures >= 3 {
                 failures = 0;
-                if begin_selection(core.clone(), jobs.clone(), preparing.clone(), closing.clone(), 5, true).is_ok() {
+                if begin_selection(core.clone(), jobs.clone(), preparing.clone(), closing.clone(), 5, true, None).is_ok() {
                     let _ = app.emit("automatic-selection", ());
                 }
             }
@@ -611,7 +616,8 @@ pub async fn start_mtu_tuning(state:host::State<'_,AppState>,request:netpulse_co
                 value["restored"]=serde_json::json!(restored);
                 // A failed restoration cannot expose an actionable suggestion.
                 if !restored {value["comparison"]["suggested_mtu"]=serde_json::Value::Null;}
-                jobs.append(&id,value.clone());let _=c.store.add_measurement("mtu_tuning",&value);
+                c.store.log_measurement(&value);
+                jobs.append(&id,value);
             }
         }
         let _=host::AppHandle.emit("mtu-tuning-finished",());jobs.finish(&id,error);

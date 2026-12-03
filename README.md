@@ -11,11 +11,11 @@ C++ / Qt Quick desktop interface with a separate Rust network controller,
 sing-box and Xray. Use System Proxy for proxy-aware applications or TUN for
 traffic capture through a virtual network adapter.
 
-**Current release: 1.0.10 · Windows x64**
+**Current release: 1.1.0 · Windows x64**
 
-[Download the installer](https://github.com/HACKYASHER/NetPulse/releases/download/v1.0.10/NetPulse-Setup.exe)
-· [Download the portable ZIP](https://github.com/HACKYASHER/NetPulse/releases/download/v1.0.10/NetPulse-Portable.zip)
-· [Release notes](https://github.com/HACKYASHER/NetPulse/releases/tag/v1.0.10)
+[Download the installer](https://github.com/HACKYASHER/NetPulse/releases/download/v1.1.0/NetPulse-Setup.exe)
+· [Download the portable ZIP](https://github.com/HACKYASHER/NetPulse/releases/download/v1.1.0/NetPulse-Portable.zip)
+· [Release notes](https://github.com/HACKYASHER/NetPulse/releases/tag/v1.1.0)
 · [Documentation](docs/README.md)
 
 ![NetPulse desktop interface](docs/images/overview.png)
@@ -23,25 +23,26 @@ traffic capture through a virtual network adapter.
 ## Features
 
 - **Overview:** country flags, transport engine selection, a connection-mode
-  picker, manual latency refresh and copyable VPN/direct public IP results.
+  picker, manual latency refresh and public IP, location and network details.
 - **Servers and subscriptions:** one compact grouped list, pinned servers,
   context-menu actions, protected URLs and refresh on startup and by interval.
-- **Routing:** EXE-name rules that survive application moves and updates,
+- **Settings → Routing:** EXE-name rules that survive application moves and updates,
   application icons, complete saved lists, JSON import/export, domain suffix
   exceptions and custom direct/proxy/block routes. New rule lists start empty.
-- **Network:** separate Connection, DNS, MTU, SNI/TLS, Transport and Sniffing
+- **Settings → Network:** separate Connection, DNS, MTU, SNI/TLS, Transport and Sniffing
   tabs. TUN Service and Engines are in Settings.
-- **Diagnostics:** Proxy GET/HEAD, TCP and ICMP latency; keepalive by default;
-  bounded HTTPS speed tests and persistent measurement history.
+- **Diagnostics:** proxy HTTPS, TCP and ICMP latency checks, Windows network
+  and clock checks, runtime file checks and recovery actions.
 - **MTU:** presets and a sequential comparison of every value in a chosen
   range, with repeated latency/loss probes, baseline controls, restoration of
   the original setting and an explicit Apply recommendation action. The test
   changes only the owned adapter MTU, without reconnecting the VPN.
-- **Playground:** grouped processes, observed sockets and engine traffic,
+- **Settings → Playground:** grouped processes, observed sockets and engine traffic,
   per-application connection events, automatic refresh and routing controls.
-- **Activity:** selectable journal/date, severity colours, copying and optional
-  follow-to-latest mode, a default All view filter and access to older pages.
-  Logs are kept for five days. Filtering does not restart VPN.
+- **Activity:** selectable journal/date, severity colours, copying and continuous
+  scrolling through older entries. The Main journal includes all sources and
+  supports a severity filter. Following the newest entry and pausing updates
+  are separate controls. Logs are kept for five days.
   Dark/light/system themes and English/Russian UI.
 - **Updates and cleanup:** official verified engine updates and rollback,
   native client update checks on startup/every six hours, automatic disposal of
@@ -58,9 +59,12 @@ NetPulse is a client: supply your own server or subscription.
 2. Open **Servers → Add connection** and import your subscription or profile.
 3. Select a server. Press the power button in **Overview** and choose
    **System Proxy**, **TUN**, or both, then confirm. Service installation uses the normal Windows
-   UAC dialog; the installer attempts to install it by default.
-4. Configure application and domain rules in **Routing** and network settings
-   in the tabs under **Network**.
+   UAC dialog. The installer attempts to install the service by default.
+   The 1.1.0 portable ZIP uses **System Proxy** and keeps its profile in `data`
+   beside `NetPulse.exe`. Use the installed edition for TUN.
+4. Configure application and domain rules in **Settings → Routing** and
+   connection parameters in **Settings → Network**. Inspect application
+   connections in **Settings → Playground**.
 
 The tray supports connect, disconnect, reconnect, connection modes, servers,
 IP checks and navigation. The installer supports update, repair and uninstall.
@@ -69,8 +73,16 @@ Settings and subscriptions are preserved by repair and uninstall.
 MTU comparison runs on the active TUN adapter without restarting the engine.
 It checks each candidate with repeated latency and loss probes and restores the
 original value. A recommendation requires repeatable improvement and a stable
-baseline. Apply the recommendation manually. Speed Test measures throughput
-separately.
+baseline. Apply the recommendation manually. Overview shows the live transfer
+rate and the last three minutes of the active session. Diagnostics shows the
+current check. The server list retains the latest latency for each test method.
+
+The **About** page shows app and engine versions, update checks, releases and
+issue reporting.
+
+**Connection details** shows the public IP and approximate location of the
+selected route. With a VPN connected, the direct route is checked when you
+select **Compare with direct**.
 
 Executables are unsigned. Tests use controlled network fixtures; elevated TUN
 and the MTU benchmark on a physical remote VPN have not been verified here.
@@ -162,6 +174,6 @@ the supplied sources. See [third-party components](THIRD-PARTY.md) and `licenses
 Developed by **HACKYASHER**, with assistance from OpenAI Codex.
 
 
-Bundled engines: official Xray **26.11.9**, official sing-box **1.14.4**, unchanged from the upstream Windows release. For source builds, run `scripts/fetch-cores.py` and `scripts/fetch-engine-sources.py` before building and packaging.
+Bundled engines: official Xray **26.11.9**, official sing-box **1.14.7**, unchanged from the upstream Windows release. For source builds, run `scripts/fetch-cores.py` and `scripts/fetch-engine-sources.py` before building and packaging.
 
 [Historical engineering records](docs/README.md#historical-records)

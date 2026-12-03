@@ -5,6 +5,21 @@ use netpulse_core::{Error, Result, core_releases::hash};
 use std::path::{Path, PathBuf};
 
 pub const FILES: [&str; 6] = ["NetPulseService.exe", "sing-box.exe", "libcronet.dll", "xray.exe", "sing-box-release.json", "xray-release.json"];
+
+pub(crate) fn lock_relocation(directory: &Path) -> Result<std::fs::File> {
+    use netpulse_core::wfp::BlockRecovery;
+
+    let lock = BlockRecovery::lock(directory)?;
+    if BlockRecovery::pending(directory)? {
+        return Err(Error::new(
+            "KillSwitchRecoveryPending",
+            "service-relocate",
+            "Перед переносом службы остановите TUN и снимите блокировку Kill Switch в настройках NetPulse.",
+        ));
+    }
+    Ok(lock)
+}
+
 /// An absent SCM registration may leave our protected transaction directories
 /// after quarantine or rollback. Preserve these originals for investigation;
 /// they are never loaded as part of a fresh installation.
@@ -167,6 +182,22 @@ mod tests {
         assert!(target.file_name().unwrap().to_string_lossy().starts_with("netpulse-maintenance-"));
         let _=std::fs::remove_dir_all(target);
     } }
+    #[test]
+    fn relocation_waits_for_explicit_recovery_and_excludes_another_writer() {
+        use netpulse_core::wfp::BlockRecovery;
+
+        let directory = Fixture::new();
+        let journal = directory.file("wfp-recovery.json", b"preserve this recovery record");
+        let error = lock_relocation(&directory.0).unwrap_err();
+        assert_eq!(error.code, "KillSwitchRecoveryPending");
+        assert_eq!(std::fs::read(&journal).unwrap(), b"preserve this recovery record");
+        std::fs::remove_file(journal).unwrap();
+
+        let lock = lock_relocation(&directory.0).unwrap();
+        assert!(BlockRecovery::lock(&directory.0).is_err());
+        drop(lock);
+        assert!(lock_relocation(&directory.0).is_ok());
+    }
     #[test]
     fn explicit_repair_can_populate_an_absent_bundle_and_preserves_unknown_files() {
         let f=Fixture::new();let source=Fixture::new();let unknown=f.file("user-note.txt",b"keep");

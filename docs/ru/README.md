@@ -6,9 +6,11 @@
 - [Архитектура и права доступа](ARCHITECTURE.md)
 - [Проверки текущего выпуска](VERIFICATION.md)
 - [Компоненты и лицензии](THIRD-PARTY.md)
+- [Дорожная карта](ROADMAP.md)
 
 ## Примечания к выпускам
 
+- [1.1.0](releases/v1.1.0.md)
 - [1.0.10](releases/v1.0.10.md)
 - [1.0.9](releases/v1.0.9.md)
 - [1.0.8](releases/v1.0.8.md)

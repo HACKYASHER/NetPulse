@@ -43,8 +43,34 @@ pub struct ProfileSummary {
     pub latency_ms: Option<u64>,
     pub latency_method: Option<String>,
     pub latency_at: Option<u64>,
-    pub latency_status: Option<String>,
+    pub latency_status: Option<LatencyStatus>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyStatus {
+    Success,
+    Timeout,
+    Failed,
+}
+
+impl LatencyStatus {
+    pub(crate) fn from_measurement(
+        has_latency: bool,
+        timeouts: u64,
+        failures: u64,
+        error_code: Option<&str>,
+    ) -> Self {
+        if has_latency {
+            Self::Success
+        } else if failures == 0 && (timeouts > 0 || error_code == Some("LatencyTimeout")) {
+            Self::Timeout
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 impl Profile {
     pub fn requires_xray(&self) -> bool {
         self.outbound["transport"]["type"] == "xhttp"

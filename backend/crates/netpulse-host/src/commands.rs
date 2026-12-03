@@ -29,7 +29,7 @@ struct AppState {
 }
 fn blocked_during_runtime_change(operation:&str)->bool {
     if matches!(operation,"install_client_update"|"start_best_server"|"start_mtu_tuning"|"start_mtu"|"mtu-tuning"){return true;}
-    matches!(operation,"connect"|"install_engine"|"activate_core_bundle"|"update_core"|"install_compatibility_runtime"|"manage_service"|"restore_data"|"delete_local_data"|"client-update"|"save_preferences"|"quick_network"|"select_profile"|"save_profile_transport"|"save_profile_json"|"import_text"|"import_clipboard"|"import_file"|"delete_profile"|"add_subscription"|"save_subscription"|"update_subscription"|"delete_subscription"|"start_latency"|"active_latency"|"start_speed")
+    matches!(operation,"connect"|"install_engine"|"activate_core_bundle"|"update_core"|"install_compatibility_runtime"|"manage_service"|"release_kill_switch"|"restore_data"|"delete_local_data"|"client-update"|"save_preferences"|"quick_network"|"select_profile"|"save_profile_transport"|"save_profile_json"|"import_text"|"import_clipboard"|"import_file"|"delete_profile"|"add_subscription"|"save_subscription"|"update_subscription"|"delete_subscription"|"start_latency"|"active_latency")
 }
 struct RuntimeOperation(Arc<std::sync::atomic::AtomicBool>);
 impl RuntimeOperation {
@@ -50,7 +50,7 @@ mod runtime_operation_tests {
         assert!(!flag.load(Ordering::Acquire));assert!(RuntimeOperation::acquire(&flag).is_ok());
     }
     #[test] fn runtime_mutations_and_diagnostic_launches_are_blocked_while_reads_remain_available() {
-        for method in ["connect","delete_local_data","restore_data","client-update","manage_service","save_preferences","select_profile","start_latency","active_latency","start_speed"]{assert!(blocked_during_runtime_change(method),"{method}");}
+        for method in ["connect","delete_local_data","restore_data","client-update","manage_service","save_preferences","select_profile","start_latency","active_latency"]{assert!(blocked_during_runtime_change(method),"{method}");}
         for method in ["bootstrap","snapshot","logs","disconnect","quit_application"]{assert!(!blocked_during_runtime_change(method),"{method}");}
     }
 }
@@ -156,6 +156,7 @@ struct Bootstrap {
     runtime_error: Option<Error>,
     runtime_preparing: bool,
     startup_smoke: bool,
+    portable: bool,
     service: netpulse_core::service::ServiceStatus,
 }
 async fn bootstrap(state: host::State<'_, AppState>) -> Result<Bootstrap> {
@@ -166,6 +167,7 @@ async fn bootstrap(state: host::State<'_, AppState>) -> Result<Bootstrap> {
     with_core(&state, "bootstrap", move |c| {
         Ok(Bootstrap {
             snapshot: c.snapshot(),
+            portable: netpulse_core::layout::running_portable(),
             preferences: c.store.preferences()?,
             profiles: c.store.profiles()?,
             subscriptions: c.store.subscriptions()?,
@@ -209,6 +211,7 @@ async fn bootstrap(state: host::State<'_, AppState>) -> Result<Bootstrap> {
                         engine_pid: None,
                         owned_by_caller: false,
                         tun_ready: false,
+                        protection: netpulse_core::service::ProtectionStatus::Unknown,
                         version: String::new(),
                         error: None,
                         diagnostic: String::new(),
@@ -221,7 +224,7 @@ async fn bootstrap(state: host::State<'_, AppState>) -> Result<Bootstrap> {
     })
     .await
 }
-async fn connect(state: host::State<'_, AppState>, id: String) -> Result<Snapshot> {
+async fn connect(state: host::State<'_, AppState>, id: String, protected: bool) -> Result<Snapshot> {
     state.diagnostics.cancel_all();
     let isolated=state.startup_smoke;
     with_core(&state, "connect", move |c| {
@@ -234,7 +237,7 @@ async fn connect(state: host::State<'_, AppState>, id: String) -> Result<Snapsho
             ));
         }
         if isolated{return Err(Error::new("VerificationOnly","verification","TUN and System Proxy are disabled in verification sessions"));}
-        c.connect(&id)
+        if protected { c.connect_protected(&id) } else { c.connect(&id) }
     })
     .await
 }
@@ -1128,7 +1131,7 @@ async fn start_latency(
                             let value = serde_json::to_value(result).unwrap_or_default();
                             if let Ok(c) = core.lock() {
                                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {break;}
-                                let _ = c.store.add_measurement("latency", &value);
+                                let _ = c.store.record_profile_latency(&value);
                             }
                             jobs.append(id, value);
                         }
@@ -1137,56 +1140,6 @@ async fn start_latency(
             })
         }));
         jobs.finish(&id, work.err().map(|_|Error::new("DiagnosticWorkerFailed","latency-job","Проверка остановлена из-за ошибки рабочего процесса; можно запустить её повторно")));
-    });
-    Ok(result_id)
-}
-async fn start_speed(
-    state: host::State<'_, AppState>,
-    request: netpulse_core::diagnostics::SpeedRequest,
-) -> Result<String> {
-    let generation=state.diagnostics.generation();
-    request.validate()?;
-    let route = with_core(&state, "start_speed", |c| Ok(c.diagnostic_route())).await?;
-    if request.mode != "direct" && route.vpn_port.is_none() {
-        return Err(Error::new(
-            "NotConnected",
-            "speed-route",
-            "Connect before starting a VPN or Compare test",
-        ));
-    }
-    let jobs = state.diagnostics.clone();
-    let core = state.core.clone();
-    let modes = if request.mode == "compare" {
-        vec!["direct", "vpn"]
-    } else if request.mode == "vpn" {
-        vec!["vpn"]
-    } else {
-        vec!["direct"]
-    };
-    let (id, cancel) = jobs.begin_if_current("speed", modes.len(),generation)?;
-    let result_id = id.clone();
-    host::async_runtime::spawn_blocking(move || {
-        let budget = request.max_payload_mib * 1024 * 1024 / modes.len() as u64;
-        for mode in modes {
-            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let result = netpulse_core::diagnostics::speed_observed(
-                &request,
-                &route,
-                mode,
-                budget,
-                &cancel,
-                &|sample| jobs.progress(&id, sample),
-            );
-            let value = serde_json::to_value(result).unwrap_or_default();
-            if let Ok(c) = core.lock() {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {break;}
-                let _ = c.store.add_measurement("speed", &value);
-            }
-            jobs.append(&id, value);
-        }
-        jobs.finish(&id, None);
     });
     Ok(result_id)
 }
@@ -1287,6 +1240,28 @@ async fn manage_service(
     })
     .await
 }
+async fn release_kill_switch(state: host::State<'_, AppState>) -> Result<()> {
+    with_core(&state, "release_kill_switch", |core| {
+        if core.snapshot().engine_pid.is_some() {
+            return Err(Error::new(
+                "ConnectionInUse",
+                "kill-switch-release",
+                "Отключите VPN перед снятием блокировки Kill Switch.",
+            ));
+        }
+        netpulse_core::service::elevated_release_protection()?;
+        let _ = core.store.log(
+            "INFO",
+            "Service",
+            "kill-switch-release",
+            "KillSwitchReleased",
+            "Windows confirmed Kill Switch recovery",
+        );
+        Ok(())
+    })
+    .await
+}
+
 async fn read_application_catalog(
     state: host::State<'_, AppState>,
 ) -> Result<Option<Vec<inventory::Application>>> {
@@ -1359,9 +1334,10 @@ async fn public_ip(state: host::State<'_, AppState>) -> Result<String> {
 }
 async fn public_ips(
     state: host::State<'_, AppState>,
+    include_direct: bool,
 ) -> Result<netpulse_core::network::PublicIps> {
     let route = with_core(&state, "public_ips", |c| Ok(c.diagnostic_route())).await?;
-    host::async_runtime::spawn_blocking(move || netpulse_core::network::public_ips(route))
+    host::async_runtime::spawn_blocking(move || netpulse_core::network::public_ips(route, include_direct))
         .await
         .map_err(|_| {
             Error::new(
@@ -1500,9 +1476,10 @@ async fn network_health(state: host::State<'_, AppState>, external: bool, monito
     let external=external && !state.startup_smoke;
     host::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        let vpn = if external {netpulse_core::health::probe_vpn(&route)} else {None};
-        if monitor && vpn != Some(false) {return None;}
-        Some(netpulse_core::health::run(prefs,snapshot,&root,&engine_path,external,vpn))
+        let vpn = snapshot.applied_preferences.as_ref().filter(|_| external)
+            .and_then(|applied| netpulse_core::health::probe_vpn(&route, applied));
+        if monitor && !vpn.as_ref().is_some_and(|result| result.is_err()) { return None; }
+        Some(netpulse_core::health::run(prefs,snapshot,&root,&engine_path,external && !monitor,vpn))
     })
         .await.map_err(|_|Error::new("HealthFailed","health","Проверка завершилась с ошибкой"))
 }

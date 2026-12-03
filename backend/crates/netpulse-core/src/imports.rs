@@ -124,11 +124,43 @@ fn finalmask(q: &mut BTreeMap<String, String>, hy2: bool) -> Result<()> {
     }
     Ok(())
 }
+fn hy2_port_ranges(value: &str, separator: char) -> Result<Vec<String>> {
+    let invalid = || error("Invalid Hysteria2 port range");
+    let ranges = value.split(',').map(|range| {
+        let (start, end) = range.split_once(separator).unwrap_or((range, range));
+        let start = start.parse::<u16>().map_err(|_| invalid())?;
+        let end = end.parse::<u16>().map_err(|_| invalid())?;
+        if start == 0 || end < start { return Err(invalid()); }
+        Ok(format!("{start}:{end}"))
+    }).collect::<Result<Vec<_>>>()?;
+    if ranges.len() > 64 { return Err(invalid()); }
+    Ok(ranges)
+}
+
+fn hy2_uri(raw: &str) -> Result<(std::borrow::Cow<'_, str>, Option<Vec<String>>)> {
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && ["hy2", "hysteria2"].iter().any(|name| scheme.eq_ignore_ascii_case(name))
+    {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, suffix) = rest.split_at(end);
+        if let Some((host, ports)) = authority.rsplit_once(':')
+            && ports.contains([',', '-'])
+            && !ports.contains(['@', ']'])
+        {
+            let ranges = hy2_port_ranges(ports, '-')?;
+            let port = ranges[0].split_once(':').unwrap().0;
+            return Ok((format!("{scheme}://{host}:{port}{suffix}").into(), Some(ranges)));
+        }
+    }
+    Ok((raw.into(), None))
+}
+
 pub fn parse_uri(raw: &str) -> Result<Profile> {
     if raw.len() > 65536 {
         return Err(error("URI exceeds 64 KiB"));
     }
-    let u = url::Url::parse(raw).map_err(|_| error("Malformed connection URI"))?;
+    let (normalized_uri, ports) = hy2_uri(raw)?;
+    let u = url::Url::parse(&normalized_uri).map_err(|_| error("Malformed connection URI"))?;
     let scheme = u.scheme();
     if ![
         "vless",
@@ -180,6 +212,8 @@ pub fn parse_uri(raw: &str) -> Result<Profile> {
                 "insecure",
                 "security",
                 "netpulse-bbr",
+                "mport",
+                "pinSHA256",
             ]
             .contains(&key.as_str()),
             _ => false,
@@ -239,9 +273,19 @@ pub fn parse_uri(raw: &str) -> Result<Profile> {
             o["password"] = json!(pass);
         }
         "hysteria2" => {
-            if get("insecure", "0") != "0" {
+            if !get("pinSHA256", "").is_empty() {
+                return Err(error("Hysteria2 certificate fingerprint pinning requires a newer compatible engine"));
+            }
+            if !["0", "false"].contains(&get("insecure", "0").as_str()) {
                 return Err(error("Hysteria2 requires TLS certificate verification (insecure=0)"));
             }
+            let ports = match (ports, q.get("mport")) {
+                (Some(_), Some(_)) => return Err(error("Conflicting Hysteria2 port ranges")),
+                (Some(ranges), None) => Some(ranges),
+                (None, Some(ranges)) => Some(hy2_port_ranges(ranges, '-')?),
+                (None, None) => None,
+            };
+            if let Some(ports) = ports { o["server_ports"] = json!(ports); }
             if q.contains_key("netpulse-bbr") {
                 o["bbr_profile"] = json!("standard");
                 o["brutal_debug"] = json!(false);
@@ -254,12 +298,12 @@ pub fn parse_uri(raw: &str) -> Result<Profile> {
             let obfs = get("obfs", "");
             let pass = get("obfs-password", "");
             if !obfs.is_empty() || !pass.is_empty() {
-                if obfs != "salamander" || pass.is_empty() {
+                if !["salamander", "gecko"].contains(&obfs.as_str()) || pass.is_empty() {
                     return Err(error(
-                        "Hysteria2 requires a complete Salamander obfuscation configuration",
+                        "Hysteria2 requires Salamander or Gecko with an obfuscation password",
                     ));
                 }
-                o["obfs"] = json!({"type":"salamander","password":pass});
+                o["obfs"] = json!({"type":obfs,"password":pass});
             }
         }
         "vless" => {
@@ -563,6 +607,7 @@ pub(crate) fn validate_outbound_schema(v: &Value) -> Result<()> {
             "tag",
             "server",
             "server_port",
+            "server_ports",
             "username",
             "password",
             "uuid",
@@ -577,6 +622,18 @@ pub(crate) fn validate_outbound_schema(v: &Value) -> Result<()> {
         ],
         "sing-box outbound",
     )?;
+    if let Some(ports) = v.get("server_ports") {
+        let valid = ports.as_array().is_some_and(|ranges| {
+            !ranges.is_empty() && ranges.len() <= 64 && ranges.iter().all(|range| {
+                range.as_str().is_some_and(|s| {
+                    s.contains(':') && !s.contains(',') && hy2_port_ranges(s, ':').is_ok()
+                })
+            })
+        });
+        if v["type"] != "hysteria2" || !valid {
+            return Err(error("Invalid Hysteria2 port ranges"));
+        }
+    }
     if let Some(tls) = v.get("tls") {
         ensure_keys(
             tls,
@@ -631,7 +688,7 @@ pub(crate) fn validate_outbound_schema(v: &Value) -> Result<()> {
     }
     if let Some(o) = v.get("obfs") {
         ensure_keys(o, &["type", "password"], "Obfuscation")?;
-        if o["type"] != "salamander" || v["type"] != "hysteria2" {
+        if !matches!(o["type"].as_str(), Some("salamander" | "gecko")) || v["type"] != "hysteria2" {
             return Err(error("Unsupported obfuscation"));
         }
     }
@@ -663,6 +720,7 @@ fn parse_clash(v: &Value) -> Result<Profile> {
             "type",
             "server",
             "port",
+            "ports",
             "username",
             "password",
             "uuid",
@@ -694,6 +752,13 @@ fn parse_clash(v: &Value) -> Result<Profile> {
         v => v,
     };
     let mut o = json!({"type":kind,"server":v["server"],"server_port":v["port"]});
+    if let Some(ports) = v.get("ports") {
+        if kind != "hysteria2" {
+            return Err(error("Port ranges require Hysteria2"));
+        }
+        let value = ports.as_str().ok_or_else(|| error("Invalid Hysteria2 port range"))?;
+        o["server_ports"] = json!(hy2_port_ranges(value, '-')?);
+    }
     for k in ["username", "password", "uuid", "flow"] {
         if let Some(value) = v.get(k) {
             o[k] = value.clone();
@@ -746,15 +811,15 @@ fn parse_clash(v: &Value) -> Result<Profile> {
         _ => return Err(error("Unsupported Clash transport")),
     }
     if v.get("obfs").is_some() || v.get("obfs-password").is_some() {
-        if v["obfs"] != "salamander"
+        if !matches!(v["obfs"].as_str(), Some("salamander" | "gecko"))
             || kind != "hysteria2"
             || v["obfs-password"].as_str().unwrap_or("").is_empty()
         {
             return Err(error(
-                "Only complete Hysteria2 Salamander obfuscation is supported",
+                "Hysteria2 requires Salamander or Gecko with an obfuscation password",
             ));
         }
-        o["obfs"] = json!({"type":"salamander","password":v["obfs-password"]});
+        o["obfs"] = json!({"type":v["obfs"],"password":v["obfs-password"]});
     }
     let p = Profile {
         id: uuid::Uuid::new_v4().to_string(),
@@ -776,7 +841,7 @@ pub fn parse(raw: &str) -> Result<Parsed> {
         return Err(error("Import is empty"));
     }
     let mut format = "uri";
-    let yaml = text.starts_with("proxies:") || text.starts_with("---");
+    let yaml = text.starts_with("---") || text.lines().any(|line| line.starts_with("proxies:"));
     if !yaml && !text.contains("://") && !text.starts_with(['{', '[']) {
         text = String::from_utf8(decode(&text.split_whitespace().collect::<String>())?)
             .map_err(|_| error("Decoded subscription must be UTF-8"))?;
@@ -818,7 +883,8 @@ pub fn parse(raw: &str) -> Result<Parsed> {
                 .ok_or_else(|| error("outbounds must be an array"))?
                 .clone()
         } else if clash {
-            ensure_keys(&v, &["proxies"], "Clash subscription")?;
+            // Clash exports can also contain routing and DNS policy. Import
+            // only the profiles, using our own routing and TLS enforcement.
             v["proxies"]
                 .as_array()
                 .ok_or_else(|| error("proxies must be an array"))?
@@ -917,6 +983,29 @@ mod tests {
             assert_eq!(explicit.outbound["tls"]["enabled"], true);
             assert!(parse_uri(&format!("{uri}&insecure=1")).is_err());
         }
+    }
+
+    #[test]
+    fn subscription_accepts_hysteria2_hopping_and_gecko() {
+        let body = concat!(
+            "hy2://fixture@[2001:db8::4]:443,2000-2100/?insecure=false&obfs=gecko&obfs-password=fixture\n",
+            "hysteria2://user:fixture@example.org:443/?mport=9000-9050,9443&sni=example.org",
+        );
+        let parsed = parse(body).unwrap();
+        assert_eq!(parsed.profiles.len(), 2);
+        assert_eq!(parsed.profiles[0].outbound["server_ports"], json!(["443:443", "2000:2100"]));
+        assert_eq!(parsed.profiles[0].outbound["obfs"]["type"], "gecko");
+        assert_eq!(parsed.profiles[1].outbound["server_ports"], json!(["9000:9050", "9443:9443"]));
+        let clash = parse(concat!(
+            "mixed-port: 7890\n",
+            "proxies:\n  - {name: fixture, type: hysteria2, server: example.org, port: 443, ports: '2000-3000', password: fixture, obfs: gecko, obfs-password: fixture}\n",
+            "proxy-groups: []\nrules: []\n",
+        )).unwrap();
+        assert_eq!(clash.profiles[0].outbound["server_ports"], json!(["2000:3000"]));
+        assert!(parse_uri("hy2://fixture@example.org:4000-3000").is_err());
+        assert!(parse_uri("hy2://fixture@example.org:443,8443?mport=9443").is_err());
+        assert!(parse_uri("hy2://fixture@example.org:443?insecure=true").is_err());
+        assert!(parse_uri("hy2://fixture@example.org:443?pinSHA256=fixture").is_err());
     }
     #[test]
     fn provider_quic_bbr_and_reality_transports() {

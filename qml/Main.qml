@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "LogText.js" as LogText
+import "LatencyText.js" as LatencyText
 
 ApplicationWindow {
     id: win
@@ -15,6 +16,10 @@ ApplicationWindow {
     readonly property bool motionEnabled: prefs.motion !== false
     property var sentPreferences: ({})
     property var snapshot: backend.data.snapshot || ({state: "disconnected"})
+    readonly property string killSwitchStatus: modelData.service ? modelData.service.protection || "" : ""
+    readonly property bool canReleaseKillSwitch: !modelData.portable && !!modelData.service
+        && modelData.service.installed && killSwitchStatus === "recovery_pending"
+        && !snapshot.engine_pid && !busy("release_kill_switch") && !busy("manage_service")
     property var profiles: modelData.profiles || []
     property var subscriptions: modelData.subscriptions || []
     property bool light: prefs.theme === "light" || (prefs.theme === "system" && Application.styleHints.colorScheme === Qt.ColorScheme.Light)
@@ -26,8 +31,11 @@ ApplicationWindow {
     readonly property color mutedColor: light ? "#536078" : "#a7b1c8"
     readonly property color accentColor: light ? "#6047ce" : "#aa9aff"
     property int page: 0
-    property var titles: [tr("Обзор", "Overview"), tr("Серверы", "Servers"), tr("Маршрутизация", "Routing"), tr("Сеть", "Network"), tr("Диагностика", "Diagnostics"), "Playground", tr("Активность", "Activity"), tr("Настройки", "Settings")]
-    property var captions: [tr("Ваше подключение под контролем","Your connection, under control"),tr("Серверы и подписки","Servers and subscriptions"),tr("Выберите, куда направлять трафик","Choose where your traffic goes"),tr("DNS, MTU, транспорт и Sniffing","DNS, MTU, transport and Sniffing"),tr("Измерения на реальных соединениях","Measurements over real connections"),tr("Процессы и их соединения","Processes and their connections"),tr("События приложения и сетевых компонентов","Application and network component events"),tr("Внешний вид, обновления и данные","Appearance, updates and data")]
+    readonly property var navigationPages: [0, 1, 4, 6, 7, 8]
+    readonly property bool inNetworkSettings: [2, 3, 5].includes(page)
+    readonly property int navigationPage: inNetworkSettings ? 7 : page
+    property var titles: [tr("Обзор", "Overview"), tr("Серверы", "Servers"), tr("Маршрутизация", "Routing"), tr("Сеть", "Network"), tr("Диагностика", "Diagnostics"), "Playground", tr("Активность", "Activity"), tr("Настройки", "Settings"), tr("О клиенте", "About")]
+    property var captions: [tr("Ваше подключение под контролем","Your connection, under control"),tr("Серверы и подписки","Servers and subscriptions"),tr("Выберите, куда направлять трафик","Choose where your traffic goes"),tr("DNS, MTU, транспорт и Sniffing","DNS, MTU, transport and Sniffing"),tr("Измерения на реальных соединениях","Measurements over real connections"),tr("Процессы и их соединения","Processes and their connections"),tr("События приложения и сетевых компонентов","Application and network component events"),tr("Внешний вид и данные","Appearance and data"),tr("Версия и поддержка","Version and support")]
 
     property var callbacks: ({})
     property var preferenceQueue: ({})
@@ -47,6 +55,8 @@ ApplicationWindow {
     property string healthError: ""
     property string healthPreviousState: ""
     property bool healthAttention: false
+    property var trafficSamples: []
+    property int trafficPid: 0
     function checkHealth(external, monitor) {
         if (!backend.ready || modelData.runtime_preparing || busy("network_health")) return
         healthError=""
@@ -54,18 +64,33 @@ ApplicationWindow {
         call("network_health",{external:external,monitor:!!monitor},function(report) {
             if (monitor && snapshot.engine_pid !== pid) return
             if (report) healthReport=report
-            if (external) healthAttention=!!report && report.checks.some(function(check) { return check.status === "warning" })
+            if (report) healthAttention=report.checks.some(function(check) { return check.status === "warning" })
         })
     }
     function checkAfterFailure() {
         if (smokeMode || healthCooldown.running || busy("network_health")) return
         healthCooldown.start()
-        checkHealth(true, false)
+        checkHealth(false, false)
     }
     onSnapshotChanged: {
         var next=snapshot.state||"disconnected"
         if (next==="error" && healthPreviousState!=="error") checkAfterFailure()
         healthPreviousState=next
+        if (next !== "connected" || !snapshot.engine_pid || !snapshot.metrics) return
+        if (trafficPid !== snapshot.engine_pid) {
+            trafficPid = snapshot.engine_pid
+            trafficSamples = []
+        }
+        var now = Date.now()
+        var last = trafficSamples[trafficSamples.length - 1]
+        if (last && now >= last.time && now - last.time < 1000) return
+        var recent = last && now < last.time ? [] : trafficSamples.filter(function(sample) { return sample.time > now - 180000 })
+        trafficSamples = recent.concat([{
+            time: now,
+            down: Number(snapshot.metrics.download_bps) || 0,
+            up: Number(snapshot.metrics.upload_bps) || 0,
+            connections: Number.isFinite(snapshot.metrics.connections) ? snapshot.metrics.connections : null
+        }])
     }
     Timer { id: healthCooldown; interval: 90000 }
     Timer {
@@ -91,7 +116,6 @@ ApplicationWindow {
     }
     property var coreReleases: []
     property var ipResult: ({})
-    property var activeProbe: ({id:"",ms:null})
     property var clientUpdate: null
     property string updateStatus: ""
     property bool updateDownloaded: false
@@ -115,9 +139,9 @@ ApplicationWindow {
     property string smokeError: ""
     readonly property string displayError: backend.errorMessage || (smokeMode ? smokeError : "")
     readonly property bool activityFitsViewport: page !== 6 || (!!pageLoader.item && pageLoader.item.consoleFitsViewport && Math.abs(bodyScroll.contentHeight-bodyScroll.availableHeight)<1)
-    property var smokeSequence: [{page:0,name:"overview"},{page:1,name:"servers"},{page:2,name:"routing"},{page:3,tab:0,name:"connection"},{page:3,tab:1,name:"dns"},{page:3,tab:2,name:"mtu"},{page:3,tab:3,name:"tls"},{page:3,tab:4,name:"transport"},{page:7,tab:1,name:"service"},{page:7,tab:2,name:"engines"},{page:3,tab:5,name:"sniffing"},{page:4,name:"diagnostics"},{page:5,name:"playground"},{page:6,name:"activity"},{page:6,category:1,name:"core-log"},{page:6,name:"activity-small-error",error:true,width:1000,height:700},{page:6,name:"activity-large-error",error:true,width:1920,height:1000},{page:7,name:"settings"},{page:0,dialog:"server",name:"server-picker"},{page:0,dialog:"mode",name:"connection-mode"},{page:1,dialog:"import",name:"add-connection"},{page:4,dialog:"history",name:"measurement-history"}]
+    property var smokeSequence: [{page:0,name:"overview"},{page:1,name:"servers"},{page:2,name:"routing"},{page:3,tab:0,name:"connection"},{page:3,tab:1,name:"dns"},{page:3,tab:2,name:"mtu"},{page:3,tab:3,name:"tls"},{page:3,tab:4,name:"transport"},{page:7,tab:1,name:"service"},{page:7,tab:2,name:"engines"},{page:3,tab:5,name:"sniffing"},{page:4,name:"diagnostics"},{page:5,name:"playground"},{page:6,name:"activity"},{page:6,category:1,name:"core-log"},{page:6,name:"activity-small-error",error:true,width:1000,height:700},{page:6,name:"activity-large-error",error:true,width:1920,height:1000},{page:7,name:"settings"},{page:8,name:"about"},{page:0,dialog:"server",name:"server-picker"},{page:0,dialog:"mode",name:"connection-mode"},{page:1,dialog:"import",name:"add-connection"},{page:0,dialog:"ip",name:"connection-details"}]
     property bool smokeFinished: false
-    property var pages: [overviewPage, serversPage, routingPage, networkPage, diagnosticsPage, playgroundPage, activityPage, settingsPage]
+    property var pages: [overviewPage, serversPage, routingPage, networkPage, diagnosticsPage, playgroundPage, activityPage, settingsPage, aboutPage]
     color: bgColor
     palette.window: bgColor; palette.windowText: textColor; palette.text: textColor
     palette.base: light ? "#f6f7fb" : "#111520"
@@ -167,7 +191,18 @@ ApplicationWindow {
     function showServers(){selectPage(1)}
     function showNetwork(){selectPage(3)}
     function showSettings(){selectPage(7)}
-    function showPublicIps(){ipResult=({});ipDialog.open();call("public_ips",{},function(value){ipResult=value})}
+    function showPublicIps() {
+        ipDialog.hasVpn = !!snapshot.engine_pid
+        ipDialog.includeDirect = !ipDialog.hasVpn
+        ipDialog.open()
+        refreshPublicIps()
+    }
+    function refreshPublicIps() {
+        ipResult = ({})
+        call("public_ips", {include_direct: ipDialog.includeDirect}, function(value) {
+            if (ipDialog.visible) ipResult = value
+        })
+    }
     function reconnectSelected(){modeDialog.open()}
     function connectTun(){setModes(!prefs.tun,!!prefs.system_proxy)}
     function connectProxy(){setModes(!!prefs.tun,!prefs.system_proxy)}
@@ -175,8 +210,36 @@ ApplicationWindow {
     function pingMethod() { return prefs.ping_method || "tcp_connect_rtt" }
     function pingLabel() { return ({proxy_https_rtt:"via Proxy GET",proxy_https_head_rtt:"via Proxy HEAD",tcp_connect_rtt:"TCP",icmp_rtt:"ICMP"})[pingMethod()] || "TCP" }
     function testServers(ids) { if (!ids.length || jobTimer.running || savingPreferences) return; beginJob("start_latency",{ids:ids,method:pingMethod()}) }
+    function selectBestServer(subscriptionId) {
+        if (jobTimer.running || savingPreferences || busy("start_best_server")) return
+        if (snapshot.engine_pid) {
+            bestServerConfirmation.subscriptionId = subscriptionId
+            bestServerConfirmation.open()
+        } else {
+            beginJob("start_best_server", {samples: 5, subscription_id: subscriptionId})
+        }
+    }
+    MotionDialog {
+        id: bestServerConfirmation
+        appWindow: win
+        property string subscriptionId: ""
+        width: Math.min(460, win.width - 48)
+        anchors.centerIn: parent; modal: true
+        title: tr("Выбрать лучший сервер?", "Select the best server?")
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: tr("NetPulse проверит серверы этой подписки. При смене сервера активные соединения прервутся.", "NetPulse will test this subscription's servers. Switching servers interrupts active connections.")
+                color: textColor; wrapMode: Text.WordWrap
+            }
+        }
+        onAccepted: if (!jobTimer.running && !savingPreferences && !busy("start_best_server"))
+            beginJob("start_best_server", {samples: 5, subscription_id: subscriptionId})
+    }
     function setModes(tun, proxy) {
         if (busy("quick_network")||busy("manage_service")||savingPreferences||diagnosticRunning)return
+        if (modelData.portable) tun = false
         if (snapshot.engine_pid) {
             if(tun&&!(modelData.service&&modelData.service.installed))call("manage_service",{install:true,upgrade:false},function(){call("quick_network",{tun:tun,system_proxy:proxy})})
             else call("quick_network",{tun:tun,system_proxy:proxy})
@@ -186,16 +249,17 @@ ApplicationWindow {
         var patch={network_preset:preset}
         if(preset!=="games")patch.mtu=mtu
         if(preset!=="custom") {patch.dns={mode:"https",server:"1.1.1.1",path:"/dns-query"};patch.dns_route=preset==="compatibility"?"direct":"vpn"}
-        if(preset==="games")patch.tun=true
-        if(preset==="games"&&snapshot.engine_pid&&!(modelData.service&&modelData.service.installed))call("manage_service",{install:true,upgrade:false},function(){save(patch)})
+        if(preset==="games"&&!modelData.portable)patch.tun=true
+        if(patch.tun&&snapshot.engine_pid&&!(modelData.service&&modelData.service.installed))call("manage_service",{install:true,upgrade:false},function(){save(patch)})
         else save(patch)
     }
     function subscriptionName(profile) { var sub=subscriptions.find(function(x){return profile && x.id===profile.subscription_id});return sub?sub.name:"" }
     function pingValue() {
-        var p=displayedServer();if(!p)return "—"
-        var cached=profiles.find(function(x){return x.id===p.id})
-        if(cached&&cached.latency_method===pingMethod())return cached.latency_ms===null||cached.latency_ms===undefined?tr("нет ответа","no response"):Math.round(cached.latency_ms)+" ms"
-        return activeProbe.id===p.id&&activeProbe.method===pingMethod()?(activeProbe.ms===null?tr("нет ответа","no response"):Math.round(activeProbe.ms)+" ms"):"—"
+        var profile = displayedServer()
+        if (!profile) return "—"
+        var cached = profiles.find(function(item) { return item.id === profile.id })
+        if (!cached || cached.latency_method !== pingMethod()) return "—"
+        return LatencyText.format(cached.latency_ms, cached.latency_status, prefs.language === "en")
     }
 
     function editJson(title, content, saveMethod, params) {
@@ -207,6 +271,12 @@ ApplicationWindow {
         if (index === 2) call("read_application_catalog", {}, function(items) { applications = items || [] })
 
         if (index === 6) backend.refresh()
+    }
+    function openSettingsSection(tab) {
+        selectPage(7)
+        Qt.callLater(function() {
+            if (page === 7 && pageLoader.item) pageLoader.item.tab = tab
+        })
     }
     function processKey(p) { return p?exe(p.path)+":"+(p.pid||"all"):"engine" }
     function observe() {
@@ -246,7 +316,7 @@ ApplicationWindow {
     }
     function refreshPing() {
         var p=displayedServer(); if(!p || jobTimer.running || savingPreferences)return
-        activeProbe={id:p.id,ms:null,method:pingMethod()}; testServers([p.id])
+        testServers([p.id])
     }
     function checkUpdate(manual) {
         if(busy("check_client_update"))return
@@ -280,8 +350,7 @@ ApplicationWindow {
     }
     function resultText(r) {
         if(r.comparison)return r.comparison.suggested_mtu?tr("Лучший результат: MTU ","Best result: MTU ")+r.comparison.suggested_mtu:tr("MTU: убедительного улучшения нет","MTU: no reliable improvement")
-        if(r.avg_ms!==undefined)return tr("Задержка: ","Latency: ")+(r.avg_ms===null?"—":Number(r.avg_ms).toFixed(1)+" ms")+"   "+r.successes+" / "+(r.successes+r.failures+r.timeouts)+tr(" успешно"," successful")+"   "+r.method
-        if(r.download_mbps!==undefined)return "↓ "+(r.download_mbps===null?"—":Number(r.download_mbps).toFixed(2))+" Mbps   ↑ "+(r.upload_mbps===null?"—":Number(r.upload_mbps).toFixed(2))+" Mbps   · "+r.mode
+        if(r.avg_ms!==undefined)return tr("Задержка: ","Latency: ")+LatencyText.format(r.avg_ms,r.status,prefs.language==="en",1)+"   "+r.successes+" / "+(r.successes+r.failures+r.timeouts)+tr(" успешно"," successful")+"   "+r.method
         if(r.suggested_mtu!==undefined)return "MTU: "+(r.suggested_mtu||"—")+" · "+(r.estimate?tr("расчётная рекомендация","estimated recommendation"):tr("измерено","measured"))+" · "+r.target
         return JSON.stringify(r)
     }
@@ -298,15 +367,16 @@ ApplicationWindow {
         return messages[reason]||reason
     }
     onClosing: function(close) { close.accepted = false; if (prefs.close_to_tray && !smokeMode) hide(); else backend.quit() }
-    onVisibilityChanged: if (visibility === Window.Minimized && prefs.minimize_to_tray && !smokeMode) hide()
+    onVisibilityChanged: if (win.visibility === Window.Minimized && prefs.minimize_to_tray && !smokeMode) hide()
     Connections {
         target: backend
         function onReadyChanged(){if(backend.ready)preferenceRetry.restart()}
         function onCompleted(id, method, result, error) {
             if(method==="network_health" && error.code) healthError=error.message
             if(method==="connect" && error.code && !["RuntimePreparing","VerificationOnly","ConnectionModeRequired"].includes(error.code)) checkAfterFailure()
+            if (!smokeMode && (error.code === "KillSwitchRecoveryPending" || (method === "connect" && error.code))) backend.refresh()
             if(method==="diagnostic_status"&&error.code==="DiagnosticNotFound"){jobTimer.stop();diagnosticId="";job=null}
-            if(method==="delete_local_data"&&!error.code){jobTimer.stop();diagnosticId="";job=null;activeProbe={id:"",ms:null};applications=[];backend.refresh()}
+            if(method==="delete_local_data"&&!error.code){jobTimer.stop();diagnosticId="";job=null;applications=[];backend.refresh()}
             if(method==="bootstrap"&&!error.code&&result) {
                 modelData=result
                 if (sourceFilter !== "all" && !subscriptions.some(function(sub) { return sub.id === sourceFilter })) sourceFilter = "all"
@@ -342,9 +412,8 @@ ApplicationWindow {
             call("diagnostic_status", {id: diagnosticId}, function(result) {
                 var progressChanged=!job||job.completed!==result.completed
                 job = result
-                if(result.kind==="latency"&&progressChanged){(result.results||[]).forEach(function(r){if(r.profile_id===activeProbe.id)activeProbe={id:r.profile_id,ms:r.avg_ms===undefined?null:r.avg_ms,method:r.method||pingMethod()}});if(result.running)backend.refresh()}
+                if(result.kind==="latency"&&progressChanged&&result.running)backend.refresh()
                 if (!result.running) {
-                    if(result.kind==="latency") (result.results||[]).forEach(function(r){if(r.id===activeProbe.id || r.profile_id===activeProbe.id)activeProbe={id:activeProbe.id,ms:r.avg_ms===undefined?null:r.avg_ms,method:r.method||pingMethod()}})
                     jobTimer.stop(); backend.refresh()
                 }
             })
@@ -354,10 +423,10 @@ ApplicationWindow {
     Timer { id: smokeTimer; interval: 750; repeat: true; onTriggered: {
         if(pageLoader.status!==Loader.Ready||smokeCaptured!==smokeFrame)return
         smokeCaptured=""
-        modeDialog.close();importDialog.close();historyDialog.close()
+        modeDialog.close();importDialog.close();ipDialog.close()
         if(pageLoader.item&&pageLoader.item.closeServerPicker)pageLoader.item.closeServerPicker()
         smokeStep++
-        if(smokeStep>=smokeSequence.length){stop();page=0;smokePages=8;smokeFinished=true;return}
+        if(smokeStep>=smokeSequence.length){stop();page=0;smokePages=pages.length;smokeFinished=true;return}
         var step=smokeSequence[smokeStep];page=step.page
         smokeError=step.error ? tr("Файлы службы недоступны. Проверьте отчёт антивируса; обновление остановлено.","Service components are unavailable. Check the antivirus report; maintenance stopped.") : ""
         width=step.width||1220;height=step.height||840
@@ -366,7 +435,15 @@ ApplicationWindow {
             if(step.dialog==="server"&&pageLoader.item)pageLoader.item.openServerPicker()
             if(step.dialog==="mode")modeDialog.open()
             if(step.dialog==="import")importDialog.open()
-            if(step.dialog==="history"){historyDialog.open();historyDialog.load()}
+            if (step.dialog === "ip") {
+                ipDialog.hasVpn = true
+                ipDialog.includeDirect = false
+                ipResult = {vpn: "203.0.113.11", vpn_location: {
+                    city: "Helsinki", region: "Uusimaa", country: "Finland",
+                    organization: "Example Network", asn: "AS64500", timezone: "Europe/Helsinki"
+                }}
+                ipDialog.open()
+            }
             if(step.category!==undefined&&pageLoader.item){smokePendingCore=true;pageLoader.item.selectCategory(step.category)}
             else smokeFrame=step.name
         })
@@ -386,23 +463,22 @@ ApplicationWindow {
                     Column { spacing: 1; Label { textFormat: Text.PlainText; text: "NetPulse"; color: textColor; font.pixelSize: 21; font.weight: Font.DemiBold } Label { textFormat: Text.PlainText; text: "NETWORK CLIENT"; color: mutedColor; font.pixelSize: 9; font.letterSpacing: 1.6 } }
                 }
                 Repeater {
-                    model: titles
+                    model: win.navigationPages
                     delegate: ItemDelegate {
-                        required property int index
-                        required property string modelData
+                        required property int modelData
                         Layout.fillWidth: true; implicitHeight: 45; topPadding: 7; bottomPadding: 7; leftPadding: 12; rightPadding: 12
                         contentItem: RowLayout { spacing: 13
                             Item { Layout.preferredWidth: 24; Layout.preferredHeight: 28; Layout.alignment: Qt.AlignVCenter
-                                Label { anchors.centerIn: parent; text: ["◉", "⇄", "⑂", "⌘", "⌁", "◎", "≡", "⚙"][index]; color: page === index ? accentColor : mutedColor; font.pixelSize: 20; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                                Label { anchors.centerIn: parent; text: ["◉", "⇄", "⑂", "⌘", "⌁", "◎", "≡", "⚙", "ⓘ"][modelData]; color: navigationPage === modelData ? accentColor : mutedColor; font.pixelSize: 20; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                             }
-                            Label { textFormat: Text.PlainText; text: modelData; color: page === index ? textColor : mutedColor; font.pixelSize: 13; font.weight: page === index ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                            Label { textFormat: Text.PlainText; text: titles[modelData]; color: navigationPage === modelData ? textColor : mutedColor; font.pixelSize: 13; font.weight: navigationPage === modelData ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                         }
                         background: Rectangle {
-                            color: page === index ? (light ? "#e0dcfb" : "#2a2544") : hovered ? (light ? "#e5e8f1" : "#1c2030") : "transparent"
+                            color: navigationPage === modelData ? (light ? "#e0dcfb" : "#2a2544") : hovered ? (light ? "#e5e8f1" : "#1c2030") : "transparent"
                             radius: 10
                             Behavior on color { enabled: win.motionEnabled; ColorAnimation { duration: 150 } }
                         }
-                        onClicked: selectPage(index)
+                        onClicked: selectPage(modelData)
                     }
                 }
                 Item { Layout.fillHeight: true }
@@ -420,7 +496,7 @@ ApplicationWindow {
                     Layout.fillWidth: true; implicitHeight: 64
                     RowLayout { anchors.fill: parent; anchors.margins: 12; spacing: 9
                         Rectangle { width: 7; height: 7; radius: 4; color: modelData.engine_ready ? "#6bd9b0" : "#e0b86d" }
-                        Column { spacing: 3; Label { textFormat: Text.PlainText; text: modelData.engine_ready ? tr("Ядра готовы", "Engines ready") : modelData.runtime_preparing ? tr("Подготовка ядер…", "Preparing engines…") : tr("Проверьте ядра", "Check engines"); font.pixelSize: 11; color: textColor } Label { textFormat: Text.PlainText; text: "NetPulse 1.0.10"; font.pixelSize: 10; color: mutedColor } }
+                        Column { spacing: 3; Label { textFormat: Text.PlainText; text: modelData.engine_ready ? tr("Ядра готовы", "Engines ready") : modelData.runtime_preparing ? tr("Подготовка ядер…", "Preparing engines…") : tr("Проверьте ядра", "Check engines"); font.pixelSize: 11; color: textColor } Label { textFormat: Text.PlainText; text: "NetPulse 1.1.0"; font.pixelSize: 10; color: mutedColor } }
                     }
                 }
             }
@@ -429,6 +505,12 @@ ApplicationWindow {
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
             RowLayout {
                 Layout.fillWidth: true; Layout.margins: 30; Layout.bottomMargin: 24
+                ActionButton {
+                    appWindow: win
+                    visible: win.inNetworkSettings
+                    text: tr("← Настройки", "← Settings")
+                    onClicked: showSettings()
+                }
                 ColumnLayout { spacing: 6; Layout.fillWidth: true
                     Label { textFormat: Text.PlainText; text: titles[page]; font.pixelSize: 27; font.weight: Font.DemiBold; color: textColor }
                     Label { textFormat: Text.PlainText; text: captions[page]; font.pixelSize: 12; color: mutedColor }
@@ -455,7 +537,11 @@ ApplicationWindow {
                     width: bodyScroll.availableWidth
                     height: page === 6 ? bodyScroll.availableHeight : implicitHeight
                     sourceComponent: pages[page]
-                    onLoaded: { if(win.motionEnabled) pageAppearance.restart(); else opacity=1 }
+                    onLoaded: {
+                        bodyScroll.contentItem.contentY = bodyScroll.contentItem.originY
+                        if (win.motionEnabled) pageAppearance.restart()
+                        else opacity = 1
+                    }
                     NumberAnimation { id: pageAppearance; target: pageLoader; property: "opacity"; from: 0.65; to: 1; duration: 160; easing.type: Easing.OutCubic }
                     Connections {
                         target: win
@@ -537,21 +623,40 @@ ApplicationWindow {
                     }
                 }
             }
-            RowLayout { Layout.fillWidth: true; spacing: 14
-                Metric { Layout.fillWidth: true; Layout.preferredWidth: 1; symbol: "↓"; tint: light?"#6047ce":"#a18dff"; label: tr("Загрузка","Download"); value: snapshot.engine_pid&&snapshot.metrics?bytes(snapshot.metrics.download_bps)+"/s":"—"; hint: tr("Всего: ","Total: ")+bytes(snapshot.metrics?snapshot.metrics.download_total:null) }
-                Metric { Layout.fillWidth: true; Layout.preferredWidth: 1; symbol: "↑"; tint: light?"#16824d":"#35d58b"; label: tr("Отправка","Upload"); value: snapshot.engine_pid&&snapshot.metrics?bytes(snapshot.metrics.upload_bps)+"/s":"—"; hint: tr("Всего: ","Total: ")+bytes(snapshot.metrics?snapshot.metrics.upload_total:null) }
-                Metric { Layout.fillWidth: true; Layout.preferredWidth: 1; symbol: "⇄"; tint: light?"#2467bd":"#62afff"; label: tr("Активные соединения","Active connections"); value: snapshot.engine_pid&&snapshot.metrics&&snapshot.metrics.connections!==undefined?String(snapshot.metrics.connections):"—"; hint: snapshot.engine_pid?tr("Соединения текущего ядра","Current engine connections"):tr("Подключение не активно","Connection is inactive") }
+            Card {
+                Layout.fillWidth: true
+                implicitHeight: trafficContents.implicitHeight + 36
+                ColumnLayout {
+                    id: trafficContents
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 12
+                    Label {
+                        text: snapshot.engine_pid || !trafficSamples.length ? tr("Трафик за 3 минуты", "Traffic over 3 minutes")
+                            : tr("Трафик последней сессии", "Last session traffic")
+                        color: textColor
+                        font.bold: true
+                        font.pixelSize: 15
+                    }
+                    TrafficGraph {
+                        appWindow: win
+                        Layout.fillWidth: true
+                        samples: trafficSamples
+                        connected: !!snapshot.engine_pid
+                        metrics: snapshot.metrics || null
+                    }
+                }
             }
             Card { Layout.fillWidth: true; implicitHeight: modesContents.implicitHeight+36
                 ColumnLayout { id: modesContents; anchors.fill: parent; anchors.margins: 18; spacing: 12
                     Label { text: tr("Режим подключения","Connection mode"); color: textColor; font.bold: true; font.pixelSize: 15 }
-                    ConnectionModes { appWindow: win; Layout.fillWidth: true; tun: !!prefs.tun; proxy: !!prefs.system_proxy; tunActive: !!snapshot.tun_active; proxyActive: !!snapshot.system_proxy_active; interactive: !busy("quick_network")&&!busy("manage_service")&&!savingPreferences&&!(job&&job.running); onChanged: function(tun,proxy){setModes(tun,proxy)} }
+                    ConnectionModes { appWindow: win; Layout.fillWidth: true; portable: !!modelData.portable; tun: !!prefs.tun; proxy: !!prefs.system_proxy; tunActive: !!snapshot.tun_active; proxyActive: !!snapshot.system_proxy_active; interactive: !busy("quick_network")&&!busy("manage_service")&&!savingPreferences&&!(job&&job.running); onChanged: function(tun,proxy){setModes(tun,proxy)} }
                     HelpText { text: snapshot.engine_pid?tr("Изменения применяются сразу. Отключение обоих режимов завершает VPN-соединение.","Changes apply immediately. Turning both modes off disconnects VPN."):tr("Можно включить оба режима. При подключении подтвердите выбранные режимы.","Both modes can be enabled together. Confirm your choices when connecting.") }
                 }
             }
             RowLayout { Layout.fillWidth: true
                 Label { text: tr("Серверов: ", "Servers: ") + profiles.length + tr("    Подписок: ", "    Subscriptions: ") + subscriptions.length; color: mutedColor; font.pixelSize: 12; Layout.fillWidth: true }
-                ActionButton { appWindow: win; text: tr("Проверить IP", "Check IP"); enabled: !busy("public_ips"); onClicked: showPublicIps() }
+                ActionButton { appWindow: win; text: tr("Сведения о подключении", "Connection details"); enabled: !busy("public_ips"); onClicked: showPublicIps() }
             }
         }
     }
@@ -675,7 +780,7 @@ ApplicationWindow {
                             Choice { appWindow: win; id: tuningMethod; values: ["https","icmp"]; model: ["HTTPS","ICMP"]; implicitWidth: 120; onActivated: tuningTarget.text=selectedValue==="icmp"?"1.1.1.1":"https://www.gstatic.com/generate_204" }
                             Input { id: tuningTarget; Layout.fillWidth: true; text: "https://www.gstatic.com/generate_204"; placeholderText: tuningMethod.selectedValue==="icmp"?"1.1.1.1 / google.com":"https://example.com/" }
                         }
-                        HelpText { text: tuningMethod.selectedValue==="https" ? tr("HTTPS проверяет реальные запросы через TUN. Сравнивает задержку, потери и джиттер, но не измеряет скорость скачивания. Для скорости используйте Speed Test после применения выбранного MTU.","HTTPS tests real requests through TUN. It compares latency, loss and jitter, but does not measure download speed. Use Speed Test after applying an MTU to compare throughput.") : tr("ICMP может не проходить через VLESS, Trojan и Hysteria2. Если узел не отвечает через TUN, тест остановится без изменения MTU. Для этих протоколов используйте HTTPS.","ICMP may not pass through VLESS, Trojan or Hysteria2. If the target does not reply through TUN, the test stops before changing MTU. Use HTTPS for these protocols.") }
+                        HelpText { text: tuningMethod.selectedValue==="https" ? tr("HTTPS проверяет реальные запросы через TUN. Сравнивает задержку, потери и джиттер, но не измеряет скорость скачивания. Подбирайте MTU по потерям пакетов и стабильности задержки.","HTTPS tests real requests through TUN. It compares latency, loss and jitter, but does not measure download speed. Choose an MTU based on packet loss and latency stability.") : tr("ICMP может не проходить через VLESS, Trojan и Hysteria2. Если узел не отвечает через TUN, тест остановится без изменения MTU. Для этих протоколов используйте HTTPS.","ICMP may not pass through VLESS, Trojan or Hysteria2. If the target does not reply through TUN, the test stops before changing MTU. Use HTTPS for these protocols.") }
                         RowLayout { Layout.fillWidth: true
                             Label { text: tr("От","From"); color: mutedColor }
                             SpinBox { id: tuningMinimum; from: 1280; to: Math.min(1500,win.prefs.mtu||1500); value: Math.min(1440,to); editable: true; enabled: !jobTimer.running }
@@ -780,15 +885,30 @@ ApplicationWindow {
                     id: healthColumn; anchors.fill: parent; anchors.margins: 20; spacing: 12
                     Component.onCompleted: if (!healthReport) checkHealth(false)
                     Label { text: tr("Проверка компьютера и настроек", "Computer and settings check"); color: textColor; font.bold: true; font.pixelSize: 16 }
-                    HelpText { text: tr("Каждые 90 секунд активный VPN проверяется HTTPS-запросом Google. При проблеме или ручной проверке клиент читает состояние Windows и оценивает часы двумя NTP-запросами Cloudflare.","Every 90 seconds a Google HTTPS request checks the active VPN. After a failure or a manual check, NetPulse reads Windows state and estimates clock offset using two Cloudflare NTP requests.") }
+                    HelpText { text: tr("При обрыве проверяются маршруты и настройки Windows. Кнопка проверки дополнительно отправляет два NTP-запроса Cloudflare для оценки времени. Без активного TUN они могут идти напрямую.","After a failure, NetPulse reads Windows routes and settings. The check button also sends two Cloudflare NTP requests to estimate clock offset. Without an active TUN they may go directly.") }
                     Flow {
                         Layout.fillWidth: true; spacing: 8
                         ActionButton { appWindow: win; text: busy("network_health") ? tr("Проверка…","Checking…") : tr("Проверить компьютер","Check computer"); enabled: !busy("network_health"); onClicked: checkHealth(true) }
-                        ActionButton { appWindow: win; text: tr("Дата и время Windows","Windows Date & Time"); onClicked: Qt.openUrlExternally("ms-settings:dateandtime") }
-                        ActionButton { appWindow: win; text: tr("Прокси Windows","Windows proxy"); onClicked: Qt.openUrlExternally("ms-settings:network-proxy") }
-                        ActionButton { appWindow: win; text: tr("Служба и ядра","Service and engines"); onClicked: page=7 }
-                        ActionButton { appWindow: win; text: tr("Переподключить…","Reconnect…"); enabled: snapshot.state==="connected" && !savingPreferences; onClicked: {healthReconnect.target=snapshot.active?snapshot.active.id:"";healthReconnect.open()} }
-                        ActionButton { appWindow: win; text: tr("Копировать отчёт","Copy report"); enabled: !!healthReport; onClicked: backend.copyText(JSON.stringify(healthReport,null,2)) }
+                        ActionButton {
+                            id: healthActionsButton
+                            appWindow: win
+                            text: tr("Действия ▾", "Actions ▾")
+                            onClicked: healthActions.popup(0, height)
+                            ThemedMenu {
+                                id: healthActions
+                                appWindow: win
+                                ThemedMenuItem { appWindow: win; text: tr("Дата и время Windows","Windows Date & Time"); onTriggered: Qt.openUrlExternally("ms-settings:dateandtime") }
+                                ThemedMenuItem { appWindow: win; text: tr("Прокси Windows","Windows proxy"); onTriggered: Qt.openUrlExternally("ms-settings:network-proxy") }
+                                ThemedMenuItem { appWindow: win; text: tr("Служба TUN","TUN service"); onTriggered: openSettingsSection(1) }
+                                ThemedMenuItem { appWindow: win; text: tr("Ядра","Engines"); onTriggered: openSettingsSection(2) }
+                                ThemedMenuItem {
+                                    appWindow: win; text: tr("Переподключить…","Reconnect…")
+                                    enabled: snapshot.state==="connected" && !savingPreferences
+                                    onTriggered: {healthReconnect.target=snapshot.active?snapshot.active.id:"";healthReconnect.open()}
+                                }
+                                ThemedMenuItem { appWindow: win; text: tr("Копировать отчёт","Copy report"); enabled: !!healthReport; onTriggered: backend.copyText(JSON.stringify(healthReport,null,2)) }
+                            }
+                        }
                     }
                     PulseLoader { appWindow: win; visible: busy("network_health") || busy("activate_core_bundle") || busy("manage_service") }
                     Flow {
@@ -825,7 +945,10 @@ ApplicationWindow {
                     HelpText { visible: healthError.length>0; text: healthError }
                     CheckBox { id: allHealthChecks; visible: !!healthReport; text: tr("Показать все проверки и настройки","Show all checks and settings") }
                     Repeater {
-                        model: healthReport ? (allHealthChecks.checked ? healthReport.checks : healthReport.checks.filter(function(check) { return check.status==="warning" || check.name==="Clock / Время" || check.name==="VPN HTTPS" })) : []
+                        model: healthReport ? (allHealthChecks.checked ? healthReport.checks : healthReport.checks.filter(function(check) {
+                            return check.status==="warning" || check.name==="Clock / Время"
+                                || check.name==="VPN HTTPS" || check.name==="Local TCP IPv6 / Локальный TCP IPv6"
+                        })) : []
                         delegate: ColumnLayout {
                             required property var modelData
                             Layout.fillWidth: true; spacing: 3
@@ -919,89 +1042,20 @@ ApplicationWindow {
             }
             Card {
                 Layout.fillWidth: true
-                implicitHeight: speedForm.implicitHeight + 40
-                ColumnLayout {
-                    id: speedForm
-                    anchors.fill: parent; anchors.margins: 20; spacing: 14
-                    Label { text: tr("Тест скорости", "Speed test"); color: textColor; font.pixelSize: 16; font.bold: true }
-                    HelpText { text: tr("Последовательная загрузка повторяется до выбранного времени или лимита трафика. Это даёт более длительное измерение, чем загрузка одного файла. На быстром соединении лимит может закончиться раньше.", "Downloads repeat until the selected duration or traffic limit is reached. This measures sustained transfers rather than a single file. A fast connection can reach the limit earlier.") }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label { text: tr("Сервис измерения", "Measurement service"); color: mutedColor; font.pixelSize: 12; Layout.fillWidth: true }
-                        ActionButton { appWindow: win; text: "Cloudflare Speed Test ↗"; onClicked: Qt.openUrlExternally("https://speed.cloudflare.com/") }
-                    }
-                    Label { text: tr("URL загрузки (HTTPS)", "Download URL (HTTPS)"); color: mutedColor; font.pixelSize: 12 }
-                    Input { id: downloadUrl; Layout.fillWidth: true; text: "https://speed.cloudflare.com/__down?bytes=8388608"; placeholderText: "https://speed.cloudflare.com/__down?bytes=8388608" }
-                    GridLayout {
-                        Layout.fillWidth: true; columns: 3; columnSpacing: 16; rowSpacing: 8
-                        Label { text: tr("Маршрут", "Route"); color: mutedColor; font.pixelSize: 12 }
-                        Label { text: tr("Время на маршрут, сек", "Time per route, sec"); color: mutedColor; font.pixelSize: 12 }
-                        Label { text: tr("Общий лимит, MiB", "Total limit, MiB"); color: mutedColor; font.pixelSize: 12 }
-                        Choice { appWindow: win;
-                            id: speedMode
-                            Layout.fillWidth: true
-                            model: [tr("Через VPN", "Via VPN"),tr("Напрямую", "Direct"),tr("Сравнить маршруты", "Compare routes")]
-                            values: ["vpn", "direct", "compare"]
-                            currentIndex: snapshot.engine_pid ? 0 : 1
-                        }
-                        SpinBox { id: speedDuration; Layout.fillWidth: true; from: 2; to: 120; value: 30; editable: true }
-                        SpinBox { id: speedBudget; Layout.fillWidth: true; from: 1; to: 1024; value: 100; editable: true }
-                    }
-                    HelpText { text: tr("Сравнение запускает два измерения по очереди: время указано для каждого маршрута, общий лимит делится между ними. Лимит учитывает измеряемую загрузку и отправку без служебных данных. «Напрямую» обходит NetPulse; другой VPN в Windows может влиять на маршрут.", "Comparison tests both routes in sequence: time is per route, and the total limit is split between them. The limit covers measured download and upload payload, excluding protocol overhead. Direct bypasses NetPulse; another Windows VPN can still affect the route.") }
-                    SettingRow {
-                        id: uploadAllowed
-                        Layout.fillWidth: true
-                        title: tr("Измерять отправку", "Measure upload")
-                        description: tr("Включите, если указанный URL принимает тестовые POST-запросы. Время делится поровну между загрузкой и отправкой; трафик остаётся в общем лимите.", "Enable only for an endpoint that accepts test POST requests. Time is split equally between download and upload, within the same total traffic limit.")
-                        checked: false
-                    }
-                    Label { text: tr("URL отправки (HTTPS)", "Upload URL (HTTPS)"); color: mutedColor; font.pixelSize: 12; visible: uploadAllowed.checked }
-                    Input { id: uploadUrl; Layout.fillWidth: true; text: "https://speed.cloudflare.com/__up"; visible: uploadAllowed.checked; enabled: uploadAllowed.checked }
-                    ActionButton { appWindow: win;
-                        text: tr("Начать измерение", "Start test")
-                        primary: true
-                        enabled: downloadUrl.text.length > 0 && !jobTimer.running && !busy("start_speed") && (speedMode.selectedValue === "direct" || !!snapshot.engine_pid)
-                        onClicked: beginJob("start_speed", {request:{download_url:downloadUrl.text,upload_url:uploadAllowed.checked?uploadUrl.text:null,upload_endpoint_confirmed:uploadAllowed.checked,mode:speedMode.selectedValue,duration_seconds:speedDuration.value,max_payload_mib:speedBudget.value}})
-                    }
-                    HelpText { visible: speedMode.selectedValue !== "direct" && !snapshot.engine_pid; text: tr("Для VPN и сравнения сначала подключитесь к серверу.", "Connect to a server before testing VPN or comparing routes.") }
-                }
-            }
-            Card {
-                Layout.fillWidth: true
                 implicitHeight: resultColumn.implicitHeight + 40
                 ColumnLayout {
                     id: resultColumn
                     anchors.fill: parent; anchors.margins: 20; spacing: 12
-                    readonly property var speedProgress: job && job.kind === "speed" ? job.progress : null
-                    function phaseName(value) { return value === "idle" ? tr("Задержка без нагрузки", "Idle latency") : value === "upload" ? tr("Отправка", "Upload") : tr("Загрузка", "Download") }
                     function routeName(value) { return value === "vpn" ? tr("Через VPN", "Via VPN") : value === "direct" ? tr("Напрямую", "Direct") : value }
-                    function milliseconds(value) { return value === null || value === undefined ? "—" : Number(value).toFixed(1) + " ms" }
                     RowLayout {
                         Layout.fillWidth: true
-                        Label { text: tr("Результаты измерений", "Measurement results"); color: textColor; font.pixelSize: 16; font.bold: true; Layout.fillWidth: true }
-                        ActionButton { appWindow: win; text: tr("История", "History"); onClicked: { historyDialog.open(); historyDialog.load() } }
+                        Label { text: tr("Текущая проверка", "Current check"); color: textColor; font.pixelSize: 16; font.bold: true; Layout.fillWidth: true }
                         ActionButton { appWindow: win; visible: jobTimer.running; text: tr("Отменить", "Cancel"); enabled: !busy("cancel_diagnostic"); onClicked: call("cancel_diagnostic", {id:diagnosticId}) }
                     }
                     RowLayout {
                         Layout.fillWidth: true
                         PulseLoader { appWindow: win; visible: jobTimer.running; running: visible; implicitHeight: 28; implicitWidth: 64 }
                         Label { text: !job ? tr("Запустите проверку", "Start a test") : (job.running ? tr("Выполняется", "Running") : job.cancelled ? tr("Отменено", "Cancelled") : tr("Завершено", "Completed")) + " · " + job.completed + " / " + job.total; color: mutedColor; Layout.fillWidth: true }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        visible: !!resultColumn.speedProgress && !!job && job.running
-                        spacing: 8
-                        Label {
-                            Layout.fillWidth: true; color: textColor; font.pixelSize: 13
-                            text: resultColumn.speedProgress ? resultColumn.routeName(resultColumn.speedProgress.mode) + " · " + resultColumn.phaseName(resultColumn.speedProgress.direction) + " · " + (resultColumn.speedProgress.elapsed_ms / 1000).toFixed(1) + tr(" сек", " sec") : ""
-                        }
-                        ProgressBar {
-                            Layout.fillWidth: true
-                            from: 0; to: resultColumn.speedProgress ? Math.max(1,resultColumn.speedProgress.payload_limit_bytes) : 1
-                            value: resultColumn.speedProgress ? resultColumn.speedProgress.download_bytes + resultColumn.speedProgress.upload_bytes : 0
-                            indeterminate: resultColumn.speedProgress && resultColumn.speedProgress.direction === "idle"
-                        }
-                        HelpText { text: resultColumn.speedProgress ? "↓ " + bytes(resultColumn.speedProgress.download_bytes) + "   ↑ " + bytes(resultColumn.speedProgress.upload_bytes) + "   / " + bytes(resultColumn.speedProgress.payload_limit_bytes) + tr(" на текущий маршрут", " on this route") : "" }
                     }
                     Label { textFormat: Text.PlainText; visible: !!job && !!job.error; text: job && job.error ? backend.readableText(job.error.message) : ""; color: light ? "#a32c43" : "#ff9eae"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     Repeater {
@@ -1012,8 +1066,6 @@ ApplicationWindow {
                             Layout.fillWidth: true; spacing: 7
                             Label { textFormat: Text.PlainText; text: { var p = profiles.find(function(p){return p.id === value.profile_id}); return p ? cleanName(p.name) : resultColumn.routeName(value.mode || job.kind) } color: textColor; font.bold: true }
                             Label { textFormat: Text.PlainText; text: resultText(value); color: textColor; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                            HelpText { visible: value.download_mbps !== undefined; text: "↓ " + bytes(value.download_bytes) + "   ↑ " + bytes(value.upload_bytes) + "   · " + ((value.duration_ms || 0) / 1000).toFixed(1) + tr(" сек", " sec") + (value.payload_limit_reached ? tr(" · достигнут лимит трафика", " · traffic limit reached") : "") }
-                            HelpText { visible: value.download_mbps !== undefined; text: tr("Задержка без нагрузки: ", "Idle latency: ") + resultColumn.milliseconds(value.idle_https_ms) + tr(" · под нагрузкой: ", " · loaded: ") + resultColumn.milliseconds(value.loaded_latency_ms) + tr(" · джиттер: ", " · jitter: ") + resultColumn.milliseconds(value.jitter_ms) }
                             Label { textFormat: Text.PlainText; visible: !!value.error || !!modelData.Err; text: value.error ? backend.readableText(value.error.message) : modelData.Err ? backend.readableText(modelData.Err.message) : ""; color: light ? "#a32c43" : "#ff9eae"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                             HelpText { visible: !!value.note; text: value.note || "" }
                         }
@@ -1125,6 +1177,43 @@ ApplicationWindow {
         onLoaded: function(source,count){if(smokeMode&&smokePendingCore&&source.indexOf("core:")===0){smokeCoreRows=count;smokePendingCore=false;smokeFrame="core-log"}}
     } }
 
+
+    Component {
+        id: aboutPage
+        ColumnLayout {
+            spacing: 16
+            Card { Layout.fillWidth: true; implicitHeight: aboutColumn.implicitHeight+40
+                ColumnLayout { id: aboutColumn; anchors.fill: parent; anchors.margins: 20; spacing: 12
+                    Label { textFormat: Text.PlainText; text: "NetPulse"; color: textColor; font.pixelSize: 17; font.bold: true }
+                    Label { textFormat: Text.PlainText; text: "1.1.0  ·  Windows x64"; color: textColor }
+                    Label { textFormat: Text.PlainText; text: "Qt Quick · Rust · sing-box "+(modelData.engine_version||"—")+" · Xray "+(modelData.xray_version||"—"); color: mutedColor; font.pixelSize: 12 }
+                }
+            }
+            Card { Layout.fillWidth: true; implicitHeight: updateColumn.implicitHeight+40
+                ColumnLayout { id: updateColumn; anchors.fill: parent; anchors.margins: 20; spacing: 12
+                    Label { textFormat: Text.PlainText; text: tr("Обновление клиента","Client updates"); color: textColor; font.pixelSize: 16; font.bold: true }
+                    Label { textFormat: Text.PlainText; text: updateStatus; visible: text.length>0; color: mutedColor; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    ActionButton { appWindow: win; text: tr("Проверить обновления","Check for updates"); enabled: !busy("check_client_update"); onClicked: checkUpdate(true) }
+                }
+            }
+
+            Card {
+                Layout.fillWidth: true; implicitHeight: supportLinks.implicitHeight + 40
+                ColumnLayout {
+                    id: supportLinks
+                    anchors.fill: parent; anchors.margins: 20; spacing: 12
+                    Label { text: tr("Релизы и поддержка", "Releases and support"); color: textColor; font.pixelSize: 16; font.bold: true }
+                    Flow {
+                        Layout.fillWidth: true; spacing: 8
+                        ActionButton { appWindow: win; text: tr("Все выпуски ↗", "All releases ↗"); onClicked: Qt.openUrlExternally("https://github.com/HACKYASHER/NetPulse/releases") }
+                        ActionButton { appWindow: win; text: tr("Сообщить об ошибке ↗", "Report a problem ↗"); onClicked: Qt.openUrlExternally("https://github.com/HACKYASHER/NetPulse/issues/new") }
+                        ActionButton { appWindow: win; text: "GitHub ↗"; onClicked: Qt.openUrlExternally("https://github.com/HACKYASHER/NetPulse") }
+                    }
+                }
+            }
+        }
+    }
+
     Component {
         id: settingsPage
         ColumnLayout {
@@ -1139,20 +1228,31 @@ ApplicationWindow {
             ColumnLayout {visible:settingsView.tab===0;Layout.fillWidth:true
 
             spacing: 18
-            Card { Layout.fillWidth: true; implicitHeight: aboutColumn.implicitHeight+40
-                ColumnLayout { id: aboutColumn; anchors.fill: parent; anchors.margins: 20; spacing: 12
-                    Label { textFormat: Text.PlainText; text: tr("О клиенте","About NetPulse"); color: textColor; font.pixelSize: 17; font.bold: true }
-                    Label { textFormat: Text.PlainText; text: "NetPulse 1.0.10 · Windows x64"; color: textColor }
-                    Label { textFormat: Text.PlainText; text: "Qt Quick · Rust · sing-box "+(modelData.engine_version||"—")+" · Xray "+(modelData.xray_version||"—"); color: mutedColor; font.pixelSize: 12 }
-                    ActionButton { appWindow: win; text: "GitHub · NetPulse ↗"; onClicked: Qt.openUrlExternally("https://github.com/HACKYASHER/NetPulse") }
-                }
-            }
-            Card { Layout.fillWidth: true; implicitHeight: updateColumn.implicitHeight+40
-                ColumnLayout { id: updateColumn; anchors.fill: parent; anchors.margins: 20; spacing: 12
-                    Label { textFormat: Text.PlainText; text: tr("Обновление клиента","Client updates"); color: textColor; font.pixelSize: 16; font.bold: true }
-                    Label { textFormat: Text.PlainText; text: tr("Проверка при запуске и каждые 6 часов. Стабильный клиент получает только обычные релизы; предварительный выпуск — также новые предварительные версии. При наличии обновления кнопка появится слева внизу.","Checks run on startup and every 6 hours. Stable clients receive stable releases; prerelease clients may also receive newer prereleases. An update button appears at the bottom left when a new version is available."); color: mutedColor; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    Label { textFormat: Text.PlainText; text: updateStatus; visible: text.length>0; color: mutedColor; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    ActionButton { appWindow: win; text: tr("Проверить обновления","Check for updates"); enabled: !busy("check_client_update"); onClicked: checkUpdate(true) }
+            ColumnLayout {
+                Layout.fillWidth: true; spacing: 8
+                Repeater {
+                    model: [2, 3, 5]
+                    delegate: ItemDelegate {
+                        id: section
+                        required property int modelData
+                        Layout.fillWidth: true
+                        leftPadding: 16; rightPadding: 16; topPadding: 12; bottomPadding: 12
+                        Accessible.name: titles[modelData]
+                        onClicked: selectPage(modelData)
+                        background: Rectangle {
+                            radius: 10
+                            border.color: section.activeFocus ? accentColor : borderColor
+                            color: section.hovered ? (light ? "#f0eef9" : "#222638") : panelColor
+                        }
+                        contentItem: RowLayout {
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 3
+                                Label { text: titles[section.modelData]; color: textColor; font.weight: Font.DemiBold }
+                                Label { text: captions[section.modelData]; color: mutedColor; font.pixelSize: 12 }
+                            }
+                            Label { text: "›"; color: accentColor; font.pixelSize: 20 }
+                        }
+                    }
                 }
             }
             Card { Layout.fillWidth: true; implicitHeight: appearanceForm.implicitHeight + 40
@@ -1181,7 +1281,7 @@ ApplicationWindow {
                         checked: win.motionEnabled
                         onToggled: function(value) { save({motion: value}) }
                     }
-                    SettingRow { Layout.fillWidth: true; title: tr("Запускать с Windows", "Start with Windows"); description: tr("Открывает NetPulse в трее после входа в Windows. Сам по себе не включает VPN — за подключение отвечает автовосстановление.", "Starts NetPulse in the tray after Windows sign-in. It does not enable VPN by itself; auto reconnect controls that."); checked: !!prefs.autostart; onToggled: function(v) { save({autostart: v}) } }
+                    SettingRow { Layout.fillWidth: true; visible: !win.modelData.portable; title: tr("Запускать с Windows", "Start with Windows"); description: tr("Открывает NetPulse в трее после входа в Windows. Сам по себе не включает VPN — за подключение отвечает автовосстановление.", "Starts NetPulse in the tray after Windows sign-in. It does not enable VPN by itself; auto reconnect controls that."); checked: !!prefs.autostart; onToggled: function(v) { save({autostart: v}) } }
                     SettingRow { Layout.fillWidth: true; title: tr("Закрывать в трей", "Close to tray"); description: tr("Кнопка закрытия скрывает окно; выход доступен в меню значка", "Closing hides the window; Quit is available in the tray menu"); checked: !!prefs.close_to_tray; onToggled: function(v) { save({close_to_tray: v}) } }
                     SettingRow { Layout.fillWidth: true; title: tr("Автовосстановление", "Auto reconnect"); description: tr("При запуске пытается восстановить выбранное соединение, если сохранён режим подключения. При проблемах с сервером запуск интерфейса остаётся доступным.", "Attempts to restore the selected connection on startup when a connection mode is saved. The interface remains available if the server cannot be reached."); checked: !!prefs.auto_reconnect; onToggled: function(v) { save({auto_reconnect: v}) } }
                     SettingRow { Layout.fillWidth: true; title: tr("Автосмена сервера", "Automatic failover"); description: tr("После трёх неудачных проверок; текущие соединения могут оборваться", "After three failed probes; existing connections may be interrupted"); checked: !!prefs.auto_failover; onToggled: function(v) { save({auto_failover: v}) } }
@@ -1201,7 +1301,6 @@ ApplicationWindow {
                     }
                     HelpText { text: tr("Временные архивы ядер очищаются после установки и при следующем запуске. Незавершённые загрузки и установщики уже установленной версии тоже удаляются; предыдущий комплект ядер остаётся для отката.","Temporary engine archives are cleared after installation and on startup. Interrupted downloads and installers for the installed version are also removed; the previous engine bundle remains for rollback.") }
                     ActionButton { appWindow: win; text: tr("Редактор всех параметров…", "Edit all preferences…"); onClicked: editJson(tr("Параметры NetPulse", "NetPulse preferences"), JSON.stringify(prefs, null, 2), "save_preferences") }
-                    Label { textFormat: Text.PlainText; text: "NetPulse 1.0.10  ·  C++ / Qt Quick  ·  Rust NetworkCore"; color: mutedColor; font.pixelSize: 11 }
                 }
             }
 
@@ -1215,16 +1314,59 @@ ApplicationWindow {
         id:servicePage
                 Card { Layout.fillWidth: true; implicitHeight: serviceForm.implicitHeight+40
                     ColumnLayout { id: serviceForm; anchors.fill: parent; anchors.margins: 20; spacing: 12
+                        Component.onCompleted: if (!smokeMode) backend.refresh()
                         Label { textFormat: Text.PlainText; text: tr("Служба TUN","TUN service"); color: textColor; font.pixelSize: 16; font.bold: true }
                         Label { textFormat: Text.PlainText; text: modelData.service?(modelData.service.error?tr("Требует внимания","Needs attention"):modelData.service.installed?tr("Установлена","Installed"):tr("Не установлена","Not installed"))+(modelData.service.running?tr(" · работает"," · running"):""):"—"; color: mutedColor }
+                        HelpText { visible: !!modelData.portable; text: tr("Для TUN запустите установленную копию NetPulse.","Run the installed edition of NetPulse to use TUN.") }
                         HelpText { visible:!!(modelData.service&&modelData.service.error); text:modelData.service&&modelData.service.error?modelData.service.error.message:"" }
+                        HelpText {
+                            visible: killSwitchStatus === "armed"
+                            text: tr("Служба TUN сообщает, что защита Kill Switch включена.", "The TUN service reports that Kill Switch is active.")
+                        }
+                        HelpText {
+                            visible: killSwitchStatus === "recovery_pending" || killSwitchStatus === "journal_present"
+                            text: killSwitchStatus === "recovery_pending"
+                                ? tr("После остановки TUN сохранилась запись Kill Switch. Прямые подключения могут блокироваться.", "The Kill Switch record is still present after TUN stopped. Direct connections may be blocked.")
+                                : tr("Запись Kill Switch найдена. Текущее состояние защиты недоступно.", "A Kill Switch record exists. Live protection status is unavailable.")
+                        }
+                        ActionButton {
+                            objectName: "releaseKillSwitch"
+                            appWindow: win
+                            visible: killSwitchStatus === "recovery_pending" && !modelData.portable
+                            enabled: win.canReleaseKillSwitch
+                            text: tr("Снять блокировку Kill Switch…", "Release Kill Switch…")
+                            onClicked: releaseProtectionConfirmation.open()
+                        }
                         HelpText { text: tr("Установка и восстановление требуют подтверждения Windows. Восстановление останавливает службу и возвращает отсутствующие компоненты из проверенного комплекта NetPulse. Если файлы удалены антивирусом, сначала проверьте его отчёт и результат проверки выпуска. Автоматическое подключение файлы не восстанавливает.","Installation and repair require Windows confirmation. Repair stops the service and restores missing components from the verified NetPulse bundle. If antivirus software removed files, check its report and the release analysis first. Connecting never restores missing files automatically.") }
                         RowLayout {
+                            visible: !modelData.portable
                             ActionButton { appWindow: win; text: modelData.service&&modelData.service.installed ? tr("Восстановить службу","Repair service") : tr("Установить службу","Install service"); enabled: !snapshot.engine_pid&&!busy("manage_service")&&!(modelData.service&&modelData.service.error&&["ServiceRegistrationDamaged","ServiceRestartRequired"].indexOf(modelData.service.error.code)>=0); onClicked: call("manage_service",{install:true,upgrade:!!(modelData.service&&modelData.service.installed),repair:!!(modelData.service&&modelData.service.installed)}) }
                             ActionButton { appWindow: win; text: tr("Удалить службу","Remove service"); enabled: !snapshot.engine_pid&&!busy("manage_service")&&!!(modelData.service&&modelData.service.installed)&&!(modelData.service.error&&["ServiceRegistrationDamaged","ServiceRestartRequired"].indexOf(modelData.service.error.code)>=0); onClicked: call("manage_service",{install:false}) }
                         }
                     }
                 }
+    }
+
+    MotionDialog {
+        id: releaseProtectionConfirmation
+        objectName: "releaseProtectionConfirmation"
+        appWindow: win
+        width: Math.min(460, win.width - 48)
+        anchors.centerIn: parent
+        modal: true
+        title: tr("Снять блокировку Kill Switch?", "Release Kill Switch?")
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        contentItem: Label {
+            text: tr("После снятия блокировки приложения смогут подключаться напрямую. Windows запросит подтверждение.", "Applications will be able to connect directly after the block is released. Windows will ask for confirmation.")
+            color: textColor
+            wrapMode: Text.WordWrap
+        }
+        onAccepted: if (win.canReleaseKillSwitch) {
+            call("release_kill_switch", {}, function() {
+                toast(tr("Блокировка Kill Switch снята", "Kill Switch block released"))
+                if (healthReport) checkHealth(false)
+            })
+        }
     }
 
     Component {
@@ -1239,7 +1381,7 @@ ApplicationWindow {
             Card { Layout.fillWidth: true; implicitHeight: coreForm.implicitHeight+40
                 ColumnLayout { id: coreForm; anchors.fill: parent; anchors.margins: 20; spacing: 14
                     Label { textFormat: Text.PlainText; text: tr("Ядра и обновления","Engines and updates"); color: textColor; font.pixelSize: 17; font.bold: true }
-                    HelpText { text: tr("Встроены официальные стабильные ядра: sing-box 1.14.4 и Xray 26.11.9. Восстановление возвращает эти версии из проверенного комплекта установщика.","Bundled official stable engines: sing-box 1.14.4 and Xray 26.11.9. Restore returns these versions from the verified installer bundle.") }
+                    HelpText { text: tr("Встроены официальные стабильные ядра sing-box 1.14.7 и Xray 26.11.9. Восстановление возвращает эти версии из проверенного комплекта установщика.","The installer includes the official stable builds of sing-box 1.14.7 and Xray 26.11.9. Restore reinstalls the verified bundled versions.") }
                     Rectangle {Layout.fillWidth:true;implicitHeight:antivirusWarning.implicitHeight+24;radius:8;color:light?"#fff4cd":"#3a321c";border.color:light?"#e3bd56":"#8b7434"
                         Label {id:antivirusWarning;anchors.fill:parent;anchors.margins:12;wrapMode:Text.WordWrap;color:light?"#745200":"#ffe18b";text:tr("⚠ При обновлении или замене ядер антивирус может удалить их файлы. В этом случае VPN перестанет работать. Проверьте отчёт антивируса перед повторной установкой.","⚠ Antivirus software may remove engine files during updates or replacement. VPN will stop working if this happens. Check the antivirus report before reinstalling.")}
                     }
@@ -1285,72 +1427,104 @@ ApplicationWindow {
         id: modeDialog; objectName: "connectionModeDialog"; anchors.centerIn: parent; width: 700; modal: true
         title: tr("Выберите режим подключения","Choose connection mode")
         function start(tun,proxy) {
-            if(!tun&&!proxy)return
+            if ((!tun && !proxy) || (snapshot.engine_pid && killSwitchStatus === "armed")) return
             var p=selected();if(!p){selectPage(1);importDialog.open();return}
-            function applyAndConnect(){call("quick_network",{tun:tun,system_proxy:proxy},function(){modeDialog.close();call("connect",{id:p.id})})}
+            var args = {id:p.id}
+            if (tun && draftProtection && fullTun) args.protected = true
+            function applyAndConnect(){call("quick_network",{tun:tun,system_proxy:proxy},function(){modeDialog.close();call("connect",args)})}
             function connectNow(){if(snapshot.engine_pid)call("disconnect",{},applyAndConnect);else applyAndConnect()}
             if(tun&&!(modelData.service&&modelData.service.installed))call("manage_service",{install:true,upgrade:false},connectNow)
             else connectNow()
         }
         property bool draftTun: false
         property bool draftProxy: false
-        onOpened: { draftTun=!!prefs.tun;draftProxy=!!prefs.system_proxy }
+        property bool draftProtection: false
+        readonly property bool fullTun: !modelData.portable && (!prefs.route_mode || prefs.route_mode === "global")
+            && !(prefs.bypass_domains || []).length
+            && !(prefs.routing_rules || []).some(function(rule) { return rule.enabled })
+        onOpened: {
+            draftTun = !modelData.portable && !!prefs.tun
+            draftProxy = !!modelData.portable || !!prefs.system_proxy
+            draftProtection = false
+        }
         ColumnLayout { anchors.fill: parent; spacing: 16
-            HelpText { text: tr("Включите TUN, System Proxy или оба режима, затем нажмите «Подключиться».","Enable TUN, System Proxy, or both, then choose Connect.") }
-            ConnectionModes { appWindow: win; Layout.fillWidth: true; tun: modeDialog.draftTun; proxy: modeDialog.draftProxy; showActual: false; interactive: !busy("quick_network")&&!busy("manage_service"); onChanged: function(tun,proxy){modeDialog.draftTun=tun;modeDialog.draftProxy=proxy} }
+            HelpText { text: modelData.portable ? tr("В переносной копии доступен System Proxy.","System Proxy is available in the portable edition.") : tr("Включите TUN, System Proxy или оба режима, затем нажмите «Подключиться».","Enable TUN, System Proxy, or both, then choose Connect.") }
+            ConnectionModes { appWindow: win; Layout.fillWidth: true; portable: !!modelData.portable; tun: modeDialog.draftTun; proxy: modeDialog.draftProxy; showActual: false; interactive: !busy("quick_network")&&!busy("manage_service"); onChanged: function(tun,proxy){modeDialog.draftTun=tun;modeDialog.draftProxy=proxy;if(!tun)modeDialog.draftProtection=false} }
+            RowLayout {
+                visible: modeDialog.draftTun && modeDialog.fullTun
+                Label { text: tr("Kill Switch для этого подключения", "Kill Switch for this connection"); color: textColor; Layout.fillWidth: true }
+                Toggle {
+                    appWindow: win
+                    objectName: "killSwitchModeSwitch"
+                    Accessible.name: tr("Kill Switch для этого подключения", "Kill Switch for this connection")
+                    checked: modeDialog.draftProtection
+                    onToggled: modeDialog.draftProtection = checked
+                }
+            }
+            HelpText {
+                visible: modeDialog.draftTun && modeDialog.fullTun && modeDialog.draftProtection
+                text: tr("Нужны IP-адрес VPN-сервера и DNS по IP через VPN. Windows запросит подтверждение. После остановки TUN блокировку можно снять в настройках службы.",
+                         "Requires an IP address for the VPN server and an IP-based DNS resolver routed through the VPN. Windows will ask for confirmation. After TUN stops, release the block in TUN service settings.")
+            }
             HelpText { visible: modeDialog.draftTun&&!(modelData.service&&modelData.service.installed); text: tr("Для TUN будет установлена служба: Windows запросит подтверждение UAC.","TUN requires service installation. Windows will ask for UAC confirmation.") }
             RowLayout { Layout.fillWidth: true
                 Item { Layout.fillWidth: true }
                 ActionButton { appWindow: win; text: tr("Отмена","Cancel"); onClicked: modeDialog.close() }
-                ActionButton { appWindow: win; objectName: "confirmConnectionModes"; text: tr("Подключиться","Connect"); primary: true; enabled: (modeDialog.draftTun||modeDialog.draftProxy)&&!savingPreferences&&!busy("quick_network")&&!busy("manage_service")&&!busy("connect"); onClicked: modeDialog.start(modeDialog.draftTun,modeDialog.draftProxy) }
+                ActionButton { appWindow: win; objectName: "confirmConnectionModes"; text: tr("Подключиться","Connect"); primary: true; enabled: (modeDialog.draftTun||modeDialog.draftProxy)&&!(snapshot.engine_pid&&killSwitchStatus==="armed")&&!savingPreferences&&!busy("quick_network")&&!busy("manage_service")&&!busy("connect"); onClicked: modeDialog.start(modeDialog.draftTun,modeDialog.draftProxy) }
             }
         }
     }
     MotionDialog {
         appWindow: win
-        id: ipDialog; anchors.centerIn: parent; width: 620; modal: true; title: tr("Публичные IP-адреса","Public IP addresses")
-        ColumnLayout { anchors.fill: parent; spacing: 16
+        id: ipDialog
+        property bool hasVpn: false
+        property bool includeDirect: false
+        anchors.centerIn: parent; width: Math.min(640, win.width-48); modal: true
+        title: tr("Сведения о подключении", "Connection details")
+        contentItem: ColumnLayout {
+            spacing: 12
+            HelpText { text: tr("Местоположение определяется приблизительно по публичному IP. Источник — GeoJS.", "Location is estimated from the public IP. Geolocation is provided by GeoJS.") }
             PulseLoader { appWindow: win; visible: busy("public_ips"); running: visible; implicitHeight: 30 }
-            Repeater { model: [{name:tr("Через VPN","Through VPN"),key:"vpn"},{name:tr("Напрямую / без NetPulse VPN","Direct / without NetPulse VPN"),key:"direct"}]
-                delegate: Card { required property var modelData; Layout.fillWidth: true; implicitHeight: ipColumn.implicitHeight+30
-                    ColumnLayout { id: ipColumn; anchors.fill: parent; anchors.margins: 15; spacing: 8
+            Repeater {
+                model: (ipDialog.hasVpn ? [{name: tr("Через VPN","Through VPN"), key: "vpn"}] : [])
+                    .concat(ipDialog.includeDirect ? [{name: tr("Прямое соединение","Direct connection"), key: "direct"}] : [])
+                delegate: Card {
+                    required property var modelData
+                    readonly property var location: ipResult[modelData.key + "_location"] || ({})
+                    Layout.fillWidth: true; implicitHeight: ipColumn.implicitHeight+30
+                    ColumnLayout {
+                        id: ipColumn
+                        anchors.fill: parent; anchors.margins: 15; spacing: 8
                         Label { textFormat: Text.PlainText; text: modelData.name; color: mutedColor; font.pixelSize: 12 }
-                        RowLayout { Layout.fillWidth: true
-                            TextField { text: ipResult[modelData.key]||"—"; readOnly: true; selectByMouse: true; color: textColor; font.family: "Consolas"; font.pixelSize: 21; Layout.fillWidth: true; background: null }
-                            ActionButton { appWindow: win; text: tr("Копировать","Copy"); enabled: !!ipResult[modelData.key]; onClicked: {backend.copyText(ipResult[modelData.key]);toast(tr("IP скопирован","IP copied"))} }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            TextField { text: ipResult[modelData.key] || "—"; readOnly: true; selectByMouse: true; color: textColor; font.family: "Consolas"; font.pixelSize: 21; Layout.fillWidth: true; background: null }
+                            ActionButton { appWindow: win; text: tr("Копировать", "Copy"); enabled: !!ipResult[modelData.key]; onClicked: backend.copyText(ipResult[modelData.key]) }
                         }
-                        Label { textFormat: Text.PlainText; text: ipResult[modelData.key+"_error"]?ipResult[modelData.key+"_error"].message:modelData.key==="vpn"&&!snapshot.engine_pid?tr("Подключите VPN для проверки","Connect VPN to test this route"):""; visible: text.length>0; color: mutedColor; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: 12 }
+                        HelpText { text: [location.city, location.region, location.country].filter(Boolean).join(" · "); visible: text.length > 0 }
+                        HelpText { text: [location.organization, location.asn, location.timezone].filter(Boolean).join(" · "); visible: text.length > 0 }
+                        HelpText { text: location.accuracy_km ? tr("Примерный радиус: %1 км", "Estimated radius: %1 km").arg(location.accuracy_km) : ""; visible: text.length > 0 }
+                        HelpText {
+                            text: ipResult[modelData.key + "_error"] ? backend.readableText(ipResult[modelData.key + "_error"].message)
+                                : modelData.key === "vpn" && !snapshot.engine_pid && !ipResult.vpn ? tr("Подключите VPN для проверки", "Connect VPN to test this route")
+                                : !!ipResult[modelData.key] && !ipResult[modelData.key + "_location"] ? tr("Местоположение недоступно", "Location unavailable") : ""
+                            visible: text.length > 0
+                        }
                     }
                 }
             }
-            RowLayout { Layout.fillWidth: true
-                ActionButton { appWindow: win; text: tr("Обновить","Refresh"); enabled: !busy("public_ips"); onClicked: call("public_ips",{},function(r){ipResult=r}) }
-                Item { Layout.fillWidth: true }
-                ActionButton { appWindow: win; text: tr("Закрыть","Close"); onClicked: ipDialog.close() }
-            }
-        }
-    }
-    MotionDialog {
-        appWindow: win
-        id: historyDialog; anchors.centerIn: parent; width: Math.min(850,win.width-100); height: win.height-140; modal: true; title: tr("История измерений","Measurement history")
-        property var records: []
-        function load(){var kind=["latency","speed","mtu","mtu_tuning"][historyKind.currentIndex];call("diagnostic_history",{kind:kind},function(items){records=items||[]})}
-        ColumnLayout { anchors.fill: parent; spacing: 14
-            Choice { appWindow: win; id: historyKind; Layout.fillWidth: true; model: [tr("Пинг","Latency"),"Speed Test","MTU",tr("Сравнение MTU","MTU comparison")]; onActivated: historyDialog.load() }
-            Label { textFormat: Text.PlainText; visible: historyDialog.records.length===0; text: tr("В этом разделе ещё нет измерений","No measurements in this section yet"); color: mutedColor; Layout.fillWidth: true }
-            ListView { id: historyList; Layout.fillWidth: true; Layout.fillHeight: true; clip: true; model: historyDialog.records; spacing: 8; ScrollBar.vertical: ScrollBar {}
-                delegate: Card { required property var modelData; width: historyList.width; implicitHeight: historyRow.implicitHeight+24
-                    ColumnLayout { id: historyRow; anchors.fill: parent; anchors.margins: 12; spacing: 8
-                        Label { textFormat: Text.PlainText; text: modelData.timestamp?new Date(modelData.timestamp*1000).toLocaleString():"MTU"; color: mutedColor; font.pixelSize: 11 }
-                        Label { textFormat: Text.PlainText; text: resultText(modelData); color: textColor; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                        Label { textFormat: Text.PlainText; visible: !!modelData.error; text: modelData.error?modelData.error.message:""; color: light?"#a32c43":"#ff9eae"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                    }
+            RowLayout {
+                Layout.fillWidth: true
+                ActionButton { appWindow: win; text: tr("Обновить", "Refresh"); enabled: !busy("public_ips"); onClicked: refreshPublicIps() }
+                ActionButton {
+                    appWindow: win
+                    text: tr("Сравнить с прямым", "Compare with direct")
+                    visible: ipDialog.hasVpn && !ipDialog.includeDirect
+                    enabled: !busy("public_ips")
+                    onClicked: { ipDialog.includeDirect = true; refreshPublicIps() }
                 }
-            }
-            RowLayout { Layout.fillWidth: true
-                ActionButton { appWindow: win; text: tr("Копировать","Copy"); onClicked: backend.copyText(JSON.stringify(historyDialog.records,null,2)) }
                 Item { Layout.fillWidth: true }
-                ActionButton { appWindow: win; text: tr("Закрыть","Close"); onClicked: historyDialog.close() }
+                ActionButton { appWindow: win; text: tr("Закрыть", "Close"); onClicked: ipDialog.close() }
             }
         }
     }
@@ -1359,13 +1533,13 @@ ApplicationWindow {
         id: updateDialog; anchors.centerIn: parent; width: 600; modal: true; title: tr("Обновление NetPulse","NetPulse update")
         ColumnLayout { anchors.fill: parent; spacing: 16
             Label { textFormat: Text.PlainText; text: clientUpdate?tr("Доступна версия ","Available version ")+clientUpdate.tag:updateStatus; color: textColor; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            Label { textFormat: Text.PlainText; text: tr("Установщик проверяется по SHA-256 официального выпуска. После подтверждения Windows защищённый помощник повторно загрузит и проверит его. Установка отключит VPN и завершит клиент.","The installer is checked against the official release SHA-256. After Windows confirmation, the protected helper downloads and verifies it again. Installation disconnects VPN and closes the client."); color: mutedColor; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: 12 }
+            Label { textFormat: Text.PlainText; text: modelData.portable ? tr("Переносной ZIP доступен на странице выпуска.","The portable ZIP is available on the release page.") : tr("Установщик проверяется по SHA-256 официального выпуска. После подтверждения Windows защищённый помощник повторно загрузит и проверит его. Установка отключит VPN и завершит клиент.","The installer is checked against the official release SHA-256. After Windows confirmation, the protected helper downloads and verifies it again. Installation disconnects VPN and closes the client."); color: mutedColor; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: 12 }
             PulseLoader { appWindow: win; visible: busy("download_client_update")||busy("install_client_update"); running: visible; implicitHeight: 30 }
             RowLayout { Layout.fillWidth: true
                 ActionButton { appWindow: win; text: tr("Страница выпуска ↗","Release page ↗"); enabled: !!clientUpdate; onClicked: if(clientUpdate)Qt.openUrlExternally(clientUpdate.page) }
                 Item { Layout.fillWidth: true }
                 ActionButton { appWindow: win; text: tr("Закрыть","Close"); onClicked: updateDialog.close() }
-                ActionButton { appWindow: win; text: updateDownloaded?tr("Установить","Install"):tr("Скачать","Download"); primary: true; enabled: !!clientUpdate&&!busy("download_client_update")&&!busy("install_client_update"); onClicked: {if(updateDownloaded)call("install_client_update",{release:clientUpdate},function(){backend.quit()});else call("download_client_update",{release:clientUpdate},function(){updateDownloaded=true;toast(tr("Установщик проверен","Installer verified"))})} }
+                ActionButton { appWindow: win; visible: !modelData.portable; text: updateDownloaded?tr("Установить","Install"):tr("Скачать","Download"); primary: true; enabled: !!clientUpdate&&!busy("download_client_update")&&!busy("install_client_update"); onClicked: {if(updateDownloaded)call("install_client_update",{release:clientUpdate},function(){backend.quit()});else call("download_client_update",{release:clientUpdate},function(){updateDownloaded=true;toast(tr("Установщик проверен","Installer verified"))})} }
             }
         }
     }

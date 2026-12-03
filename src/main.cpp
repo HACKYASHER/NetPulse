@@ -64,10 +64,24 @@ private:
  QFileIconProvider provider; QCache<QString,QPixmap> cache{1000};
 };
 int main(int argc, char** argv) {
+    bool portable = false;
+#ifdef Q_OS_WIN
+    std::vector<wchar_t> executable(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (length && length < executable.size()) {
+        const QFileInfo program(QString::fromWCharArray(executable.data(), length));
+        const QFileInfo marker(program.dir().filePath(QStringLiteral("portable.flag")));
+        portable = marker.isFile() && !marker.isSymLink();
+    }
+    if (portable) {
+        for (const auto* name : {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH"})
+            qunsetenv(name);
+    }
+#endif
     QApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("NetPulse"));
     QCoreApplication::setOrganizationName(QStringLiteral("NetPulse"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.0.10"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.1.0"));
     QApplication::setFont(QFont(QStringLiteral("Segoe UI"), 10));
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     QCommandLineParser parser;
@@ -92,7 +106,8 @@ int main(int argc, char** argv) {
 
     std::vector<std::unique_ptr<QLockFile>> legacyLocks;
     if (dataDirectory.isEmpty()) {
-        QStringList sources{qEnvironmentVariable("LOCALAPPDATA")+QStringLiteral("/NetPulseQt")};
+        QStringList sources;
+        if (!portable) sources.append(qEnvironmentVariable("LOCALAPPDATA")+QStringLiteral("/NetPulseQt"));
         if (!parser.isSet(QStringLiteral("installer-check"))) {
             QProcess paths;paths.setProgram(QCoreApplication::applicationDirPath()+QStringLiteral("/netpulsed.exe"));paths.setArguments({QStringLiteral("--profile-paths")});
 #ifdef Q_OS_WIN
@@ -175,10 +190,11 @@ int main(int argc, char** argv) {
     auto* reconnectAction=menu.addAction(QStringLiteral("Переподключиться…"),window,[invoke]{invoke("reconnectSelected");});
     auto* modes=menu.addMenu(QStringLiteral("Режим подключения"));
     auto* tunAction=modes->addAction(QStringLiteral("TUN"),window,[invoke]{invoke("connectTun");});tunAction->setCheckable(true);
+    tunAction->setVisible(!portable);
     auto* proxyAction=modes->addAction(QStringLiteral("System Proxy"),window,[invoke]{invoke("connectProxy");});proxyAction->setCheckable(true);
     menu.addSeparator();
     auto* serversAction=menu.addAction(QStringLiteral("Серверы…"),window,[invoke]{invoke("showServers");});
-    auto* ipAction=menu.addAction(QStringLiteral("Проверить IP…"),window,[invoke]{invoke("showPublicIps");});
+    auto* ipAction=menu.addAction(QStringLiteral("Сведения о подключении…"),window,[invoke]{invoke("showPublicIps");});
     auto* networkAction=menu.addAction(QStringLiteral("Сеть…"),window,[invoke]{invoke("showNetwork");});
     auto* settingsAction=menu.addAction(QStringLiteral("Настройки…"),window,[invoke]{invoke("showSettings");});
     menu.addSeparator();auto* quitAction=menu.addAction(QStringLiteral("Выход"),&backend,&Backend::quit);
@@ -196,7 +212,7 @@ int main(int argc, char** argv) {
             reconnectAction->setText(en?QStringLiteral("Reconnect…"):QStringLiteral("Переподключиться…"));
             modes->setTitle(en?QStringLiteral("Connection mode"):QStringLiteral("Режим подключения"));
             serversAction->setText(en?QStringLiteral("Servers…"):QStringLiteral("Серверы…"));
-            ipAction->setText(en?QStringLiteral("Check IP…"):QStringLiteral("Проверить IP…"));
+            ipAction->setText(en?QStringLiteral("Connection details…"):QStringLiteral("Сведения о подключении…"));
             networkAction->setText(en?QStringLiteral("Network…"):QStringLiteral("Сеть…"));
             settingsAction->setText(en?QStringLiteral("Settings…"):QStringLiteral("Настройки…"));
             quitAction->setText(en?QStringLiteral("Quit"):QStringLiteral("Выход"));

@@ -7,6 +7,7 @@ ComboBox {
  property var appWindow: ApplicationWindow.window
  readonly property bool lightTheme: !!appWindow && appWindow.light
  property var values: []
+ wheelEnabled: false
  readonly property string selectedValue: values.length && currentIndex>=0 ? String(values[currentIndex]) : currentText
  implicitHeight: 42; implicitWidth: 210
  font.pixelSize: 13

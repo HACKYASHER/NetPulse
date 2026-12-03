@@ -25,6 +25,39 @@ fn maintenance_exit(error: &Error) -> i32 {
 }
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--approve-protection-start") {
+        let result = (|| {
+            let [_, _, pid, session] = args.as_slice() else {
+                return Err(Error::new("InstallArguments", "kill-switch-approval", "Expected a controller PID and session"));
+            };
+            let pid = pid.parse::<u32>()
+                .map_err(|_| Error::new("InstallArguments", "kill-switch-approval", "Invalid controller PID"))?;
+            let session = session.parse::<uuid::Uuid>()
+                .map_err(|_| Error::new("InstallArguments", "kill-switch-approval", "Invalid session"))?;
+            service::approve_protection_start_via_service(pid, session)
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(if error.code == "ConnectionInUse" { 25 } else { 28 });
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--release-protection") {
+        let result = if args.len() == 2 {
+            service::release_protection_via_service()
+        } else {
+            Err(Error::new("InstallArguments", "kill-switch-release", "Unexpected recovery arguments"))
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(match error.code.as_str() {
+                "ConnectionInUse" => 25,
+                "ServiceOwnerMismatch" | "KillSwitchAdministratorRequired" => 27,
+                _ => 26,
+            });
+        }
+        return;
+    }
     if args.get(1).is_some_and(|a|a=="--client-update") {
         let result=if args.len()==3{client_update::install(&args[2])}else{Err(Error::new("InstallArguments","client-update","Expected an official release tag"))};
         if let Err(e)=result{eprintln!("{e}");std::process::exit(1);}return;
@@ -503,6 +536,7 @@ fn upgrade(args: &[String], repair:bool) -> Result<()> {
 
 fn relocate_service(owner: &str, source: &std::path::Path, approvals: &[netpulse_core::core_releases::Approval], old: &std::path::Path, handle: &windows_service::service::Service) -> Result<()> {
     use windows_service::service::{ServiceErrorControl,ServiceInfo,ServiceStartType};
+    let recovery_lock = maintenance::lock_relocation(old)?;
     let dest=service::canonical_service_directory()?;
     netpulse_core::layout::prepare_install_root(&service::application_directory()?)?;
     netpulse_core::layout::normal_directory(&dest)?;
@@ -516,7 +550,7 @@ fn relocate_service(owner: &str, source: &std::path::Path, approvals: &[netpulse
     service::validate_service_files(&dest)?;netpulse_core::engine::verify_engine(&dest.join("sing-box.exe"))?;netpulse_core::runtime::verify_xray(&dest.join("xray.exe"))?;
     for name in maintenance::FILES {if dest.join(name).exists(){service::protect_install_path(&dest.join(name))?;}}
     // Preserve the old working service until the complete new copy is verified.
-    stop_installed(owner)?;service::recover_routes()?;
+    stop_installed(owner)?;
     let info=ServiceInfo{name:service::SERVICE_NAME.into(),display_name:"NetPulse Network Core".into(),service_type:ServiceType::OWN_PROCESS,start_type:ServiceStartType::OnDemand,error_control:ServiceErrorControl::Normal,executable_path:dest.join("NetPulseService.exe"),launch_arguments:vec![],dependencies:vec![],account_name:None,account_password:None};
     handle.change_config(&info).map_err(service::service_configuration_error)?;
     // SCM now references these files. Even if readback fails, keep both copies.
@@ -527,6 +561,7 @@ fn relocate_service(owner: &str, source: &std::path::Path, approvals: &[netpulse
         let path=old.join(name);
         match std::fs::remove_file(&path) {Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(Error::io("service-legacy-cleanup",e))}
     }
+    drop(recovery_lock);
     let _=std::fs::remove_dir(old);
     Ok(())
 }
@@ -691,6 +726,8 @@ fn uninstall() -> Result<()> {
     // Resolve the verified SCM location before deletion marks the registration
     // for removal. Querying SCM afterward can return ERROR_SERVICE_MARKED_FOR_DELETE.
     let dest = netpulse_core::service::protected_directory()?;
+    netpulse_core::service::recover_routes()?;
+    netpulse_core::wfp::BlockRecovery::remove_from(&dest)?;
     service.delete().map_err(|_| {
         Error::new(
             "ServiceDeleteFailed",

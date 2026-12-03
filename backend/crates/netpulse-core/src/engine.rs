@@ -58,41 +58,52 @@ fn sensitive(v: &Value, key: &str, out: &mut Vec<String>) {
     }
 }
 
-pub const ENGINE_VERSION: &str = "1.14.4";
-pub const ENGINE_SHA256: &str = "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9";
-pub const CRONET_SHA256: &str = "3217c6260fbca5f16072e0b79735742f40109a63bb0ff88fd6b96dd6b54a2928";
+pub const ENGINE_VERSION: &str = "1.14.7";
+pub const ENGINE_SHA256: &str = "314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3";
+pub const CRONET_SHA256: &str = "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2";
+pub(crate) const PREVIOUS_ENGINE_SHA256: &str =
+    "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9";
+pub(crate) const PREVIOUS_CRONET_SHA256: &str =
+    "3217c6260fbca5f16072e0b79735742f40109a63bb0ff88fd6b96dd6b54a2928";
+
+fn engine_component_hash(mut file: std::fs::File) -> Result<String> {
+    let mut digest = Sha256::new();
+    let mut block = [0u8; 65536];
+    loop {
+        let n = file.read(&mut block).map_err(|e| Error::io("engine-verify", e))?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&block[..n]);
+    }
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
 
 pub fn verify_engine(path: &Path) -> Result<()> {
-    std::fs::File::open(path).map_err(|e| component_access_error(&path.to_string_lossy(), e))?;
+    let executable = std::fs::File::open(path)
+        .map_err(|e| component_access_error(&path.to_string_lossy(), e))?;
     if crate::core_releases::verify_custom(path, "sing-box")? {
         return Ok(());
     }
-    for (p, expected) in [
-        (path.to_path_buf(), ENGINE_SHA256),
-        (path.with_file_name("libcronet.dll"), CRONET_SHA256),
-    ] {
-        let mut file =
-            std::fs::File::open(&p).map_err(|e| component_access_error(&p.to_string_lossy(), e))?;
-        let mut digest = Sha256::new();
-        let mut block = [0u8; 65536];
-        loop {
-            let n = file
-                .read(&mut block)
-                .map_err(|e| Error::io("engine-verify", e))?;
-            if n == 0 {
-                break;
-            }
-            digest.update(&block[..n]);
+    let mismatch = || Error::new(
+        "EngineHashMismatch",
+        "engine-verify",
+        "Engine component differs from the pinned NetPulse runtime",
+    );
+    let expected_dll = match engine_component_hash(executable)?.as_str() {
+        ENGINE_SHA256 => CRONET_SHA256,
+        PREVIOUS_ENGINE_SHA256
+        | "5c19bb3f8c12d4e85b3d47fe63123a7624b314b58dd7a8e32f51004f1c4d2faf"
+        | "d9165cec1cd167e589c40f3454e31c77c18066490e1ddd7117f83e929deeea5d" => {
+            PREVIOUS_CRONET_SHA256
         }
-        let actual=digest.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
-        let previous=p==path && ["5c19bb3f8c12d4e85b3d47fe63123a7624b314b58dd7a8e32f51004f1c4d2faf","d9165cec1cd167e589c40f3454e31c77c18066490e1ddd7117f83e929deeea5d"].contains(&actual.as_str());
-        if actual!=expected && !previous {
-            return Err(Error::new(
-                "EngineHashMismatch",
-                "engine-verify",
-                "Engine component differs from the pinned NetPulse runtime",
-            ));
-        }
+        _ => return Err(mismatch()),
+    };
+    let dll = path.with_file_name("libcronet.dll");
+    let file = std::fs::File::open(&dll)
+        .map_err(|e| component_access_error(&dll.to_string_lossy(), e))?;
+    if engine_component_hash(file)? != expected_dll {
+        return Err(mismatch());
     }
     Ok(())
 }
@@ -122,6 +133,23 @@ pub fn configuration(
     api_secret: &str,
     proxy_secret: &str,
 ) -> Result<Value> {
+    configuration_with_lan(profile, prefs, api_port, api_secret, proxy_secret, &[])
+}
+
+pub(crate) struct LanRoute<'a> {
+    pub interface_index: u32,
+    pub interface_alias: &'a str,
+    pub cidr: String,
+}
+
+pub(crate) fn configuration_with_lan(
+    profile: &Profile,
+    prefs: &Preferences,
+    api_port: u16,
+    api_secret: &str,
+    proxy_secret: &str,
+    lan_routes: &[LanRoute<'_>],
+) -> Result<Value> {
     profile.validate()?;
     let profile = profile.resolved_with(prefs)?;
     let normalized = prefs.clone().normalized();
@@ -129,6 +157,7 @@ pub fn configuration(
     prefs.validate()?;
     let mut outbound = profile.outbound.clone();
     outbound["tag"] = json!("proxy");
+    let mut outbounds = vec![outbound, json!({"type":"direct","tag":"direct"})];
     let mut rules = vec![
         json!({"port":53,"action":"sniff"}),
         json!({"protocol":"dns","action":"hijack-dns"}),
@@ -151,12 +180,75 @@ pub fn configuration(
         }
         rules.push(sniff);
     }
+    let first_custom_rule = rules.len();
     if !prefs.bypass_domains.is_empty() {
         rules.push(
             json!({"domain_suffix":prefs.bypass_domains,"action":"route","outbound":"direct"}),
         );
     }
     crate::advanced_routing::append_rules(&mut rules, prefs);
+    if prefs.effective_tun() {
+        let split = matches!(prefs.route_mode, RouteMode::Whitelist | RouteMode::Blacklist);
+        let mut local_ip = json!({"ip_cidr":[
+            "10.0.0.0/8","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12",
+            "192.168.0.0/16","224.0.0.0/24","255.255.255.255/32",
+            "::1/128","fc00::/7","fe80::/10","ff02::/16"
+        ]});
+        if prefs.fake_ip {
+            local_ip = json!({"type":"logical","mode":"and","rules":[
+                local_ip, {"ip_cidr":[crate::advanced_routing::FAKE_IPV6_RANGE],"invert":true}
+            ]});
+        }
+        let inbounds = if split { json!(["tun-in", "local-proxy"]) } else { json!(["tun-in"]) };
+        let local = json!({"type":"logical","mode":"and","rules":[
+            {"inbound":inbounds},
+            {"type":"logical","mode":"or","rules":[
+                {"domain":["localhost"],"domain_suffix":["local","home.arpa"]},
+                local_ip
+            ]}
+        ]});
+        if split {
+            // Explicit reject rules still apply. A routing override that sends a
+            // process through the proxy must respect the local destination guard.
+            let mut non_local = local.clone();
+            non_local["invert"] = json!(true);
+            let non_lan = (!lan_routes.is_empty()).then(|| json!({
+                "type":"logical", "mode":"and", "invert":true, "rules":[
+                    local.clone(),
+                    {"ip_cidr":lan_routes.iter().map(|route| &route.cidr).collect::<std::collections::BTreeSet<_>>()}
+                ]
+            }));
+            for rule in &mut rules[first_custom_rule..] {
+                let guard = match rule["outbound"].as_str() {
+                    Some("proxy") => Some(&non_local),
+                    Some("direct") => non_lan.as_ref(),
+                    _ => None,
+                };
+                if let Some(guard) = guard {
+                    let mut matcher = std::mem::take(rule);
+                    let fields = matcher.as_object_mut().unwrap();
+                    fields.remove("action");
+                    let outbound = fields.remove("outbound").unwrap();
+                    *rule = json!({"type":"logical","mode":"and","rules":[matcher,guard],
+                        "action":"route","outbound":outbound});
+                }
+            }
+            let mut configured_interfaces = std::collections::BTreeSet::new();
+            for route in lan_routes {
+                let tag = format!("lan-{}", route.interface_index);
+                if configured_interfaces.insert(route.interface_index) {
+                    outbounds.push(json!({"type":"direct","tag":tag,"bind_interface":route.interface_alias}));
+                }
+                rules.push(json!({"type":"logical","mode":"and","rules":[
+                    local, {"ip_cidr":[route.cidr]}
+                ],"action":"route","outbound":tag}));
+            }
+        }
+        let mut local = local;
+        local["action"] = json!("route");
+        local["outbound"] = json!("direct");
+        rules.push(local);
+    }
     let final_ = match prefs.route_mode {
         RouteMode::Direct => "direct",
         RouteMode::Global => "proxy",
@@ -189,7 +281,7 @@ pub fn configuration(
     if prefs.effective_tun() {
         inbounds.push(json!({"type":"tun","tag":"tun-in","interface_name":"NetPulse","address":["172.31.255.1/30","fdfe:dcba:9876::1/126"],"mtu":prefs.mtu,"auto_route":true,"strict_route":true,"stack":if prefs.network_preset == "compatibility" { "mixed" } else { "system" }}));
     }
-    let mut config = json!({"log":{"level":match prefs.logging_level.as_str(){"DEBUG"=>"debug","WARNING"=>"warn","ERROR"=>"error",_=>"info"},"disabled":false,"timestamp":true},"dns":{"servers":[prefs.dns_server(),{"type":"local","tag":"bootstrap"}],"final":"resolver","strategy":"prefer_ipv4"},"inbounds":inbounds,"outbounds":[outbound,{"type":"direct","tag":"direct"}],"route":{"rules":rules,"final":final_,"auto_detect_interface":true,"default_domain_resolver":"bootstrap"},"experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{api_port}"),"secret":api_secret}}});
+    let mut config = json!({"log":{"level":match prefs.logging_level.as_str(){"DEBUG"=>"debug","WARNING"=>"warn","ERROR"=>"error",_=>"info"},"disabled":false,"timestamp":true},"dns":{"servers":[prefs.dns_server(),{"type":"local","tag":"bootstrap"}],"final":"resolver","strategy":"prefer_ipv4"},"inbounds":inbounds,"outbounds":outbounds,"route":{"rules":rules,"final":final_,"auto_detect_interface":true,"default_domain_resolver":"bootstrap"},"experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{api_port}"),"secret":api_secret}}});
     if !prefs.bypass_domains.is_empty() {
         config["dns"]["reverse_mapping"] = json!(true);
         config["dns"]["rules"] =
@@ -468,6 +560,40 @@ pub fn install(data_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn lan_bypasses_all_tun_modes_without_bypassing_dns_or_fakeip() {
+        use super::*;
+        let profile = crate::imports::parse_uri("socks5://example.org:1080").unwrap();
+        for route_mode in [RouteMode::Global, RouteMode::Whitelist, RouteMode::Blacklist] {
+            let split = route_mode != RouteMode::Global;
+            let prefs = Preferences {
+                tun: true, fake_ip: true, route_mode,
+                routing_rules: vec![
+                    crate::advanced_routing::Rule {enabled: true, kind:"domain".into(), value:"localhost".into(), action:"proxy".into()},
+                    crate::advanced_routing::Rule {enabled: true, kind:"cidr".into(), value:"192.168.10.2/32".into(), action:"reject".into()},
+                ],
+                ..Default::default()
+            };
+            let config = configuration(&profile, &prefs, 2081, "api", "proxy").unwrap();
+            let rules = config["route"]["rules"].as_array().unwrap();
+            assert_eq!(rules[1]["action"], "hijack-dns");
+            let local = rules.iter().find(|r| r["outbound"] == "direct" && r["type"] == "logical").unwrap();
+            assert_eq!(local["outbound"], "direct");
+            assert_eq!(local["rules"][0]["inbound"], if split { json!(["tun-in","local-proxy"]) } else { json!(["tun-in"]) });
+            let local_ip = &local["rules"][1]["rules"][1]["rules"];
+            assert!(local_ip[0]["ip_cidr"].as_array().unwrap().contains(&json!("192.168.0.0/16")));
+            assert_eq!(local_ip[1]["ip_cidr"], json!([crate::advanced_routing::FAKE_IPV6_RANGE]));
+            assert_eq!(local_ip[1]["invert"], true);
+            let proxy = rules.iter().find(|r| r["outbound"] == "proxy").unwrap();
+            if split {
+                assert_eq!(proxy["rules"][1]["invert"], true);
+                assert_eq!(proxy["rules"][1]["rules"], local["rules"]);
+            } else {
+                assert_eq!(proxy["domain_suffix"], json!(["localhost"]));
+            }
+            assert!(rules.iter().any(|r| r["action"] == "reject" && r["ip_cidr"] == json!(["192.168.10.2/32"])));
+        }
+    }
+    #[test]
     fn missing_and_denied_components_report_the_actual_file_and_distinct_reason() {
         let missing=super::component_access_error(r"C:\NetPulse\data\engine\sing-box.exe",std::io::Error::from_raw_os_error(2));
         let denied=super::component_access_error(r"C:\NetPulse\cores\libcronet.dll",std::io::Error::from_raw_os_error(5));
@@ -477,7 +603,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     #[ignore = "Pinned core, owned loopback HTTP only; never creates TUN or changes Windows proxy"]
-    fn tun_public_proxy_does_not_challenge_cached_clients_but_diagnostics_stay_private() {
+    fn split_tun_public_proxy_keeps_lan_direct_and_diagnostics_private() {
         use std::{
             io::{Read, Write},
             net::{TcpListener, TcpStream},
@@ -493,6 +619,13 @@ mod tests {
                 tun: true,
                 system_proxy: false,
                 proxy_port: public,
+                route_mode: RouteMode::Blacklist,
+                routing_rules: vec![crate::advanced_routing::Rule {
+                    enabled: true,
+                    kind: "cidr".into(),
+                    value: "127.0.0.0/8".into(),
+                    action: "proxy".into(),
+                }],
                 ..Default::default()
             },
             crate::runtime::free_port().unwrap(),
@@ -508,7 +641,7 @@ mod tests {
             .unwrap()
             .retain(|i| i["type"] != "tun");
         config["inbounds"].as_array_mut().unwrap().push(json!({"type":"mixed","tag":"diagnostic","listen":"127.0.0.1","listen_port":diag,"users":[{"username":"netpulse","password":"private-fixture"}]}));
-        config["route"]["final"] = json!("direct");
+        assert_eq!(config["route"]["final"], "proxy");
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/fixture", origin.local_addr().unwrap());
         origin.set_nonblocking(true).unwrap();

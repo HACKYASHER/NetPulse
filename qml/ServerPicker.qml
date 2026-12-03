@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "LatencyText.js" as LatencyText
 
 Button {
     id: control
@@ -95,7 +96,13 @@ Button {
                             Label { textFormat: Text.PlainText; text: control.appWindow.cleanName(option.modelData.name); color: control.appWindow.textColor; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                             Label { textFormat: Text.PlainText; text: option.modelData.protocol.toUpperCase()+" · "+option.modelData.host+":"+option.modelData.port; color: control.appWindow.mutedColor; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideMiddle }
                         }
-                        Label { text: option.highlighted?"✓":option.modelData.latency_ms===null||option.modelData.latency_ms===undefined?"—":Math.round(option.modelData.latency_ms)+" ms"; color: control.appWindow.accentColor }
+                        Label {
+                            objectName: "quickServerLatency"
+                            text: LatencyText.format(option.modelData.latency_ms, option.modelData.latency_status,
+                                                     control.appWindow.prefs.language === "en")
+                            color: control.appWindow.mutedColor
+                        }
+                        Label { visible: option.highlighted; text: "✓"; color: control.appWindow.accentColor }
                     }
                     background: Rectangle { radius: 8; color: option.highlighted?(control.light?"#e8dffb":"#2b2542"):option.hovered?(control.light?"#eee9fa":"#303046"):"transparent" }
                     onClicked: control.chosen(modelData.id)

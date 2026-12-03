@@ -25,15 +25,6 @@ Item {
             anchors.right: parent.right
             policy: ScrollBar.AsNeeded
         }
-        // Own the wheel even at the list boundary so the enclosing page stays put.
-        WheelHandler {
-            target: null
-            onWheel: function(event) {
-                var delta = event.pixelDelta.y || event.angleDelta.y / 120 * 52
-                applications.contentY = Math.max(0, Math.min(Math.max(0, applications.contentHeight - applications.height), applications.contentY - delta))
-                event.accepted = true
-            }
-        }
         delegate: Rectangle {
             id: row
             required property var modelData

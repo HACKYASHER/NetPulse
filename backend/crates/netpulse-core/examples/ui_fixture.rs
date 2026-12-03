@@ -17,8 +17,8 @@ fn main() {
  let prefs=Preferences{selected_profile:Some(profiles[2].id.clone()),favorites:vec![profiles[0].id.clone()],applications:vec!["netpulse.exe".into(),"steam.exe".into()],bypass_domains:vec!["ru".into(),"su".into()],..Preferences::default()};
  store.save_preferences(&prefs).unwrap();
  inventory::write_catalog(&dir,vec![inventory::Application{name:"NetPulse".into(),path:std::env::current_dir().unwrap().parent().unwrap().join("release/NetPulse/NetPulse.exe").to_string_lossy().into_owned(),source:"fixture".into()},inventory::Application{name:"Steam".into(),path:r"C:\Program Files (x86)\Steam\steam.exe".into(),source:"fixture".into()}]).unwrap();
- store.add_measurement("latency",&serde_json::json!({"profile_id":profiles[2].id,"method":"proxy_https_rtt","avg_ms":42.5,"timestamp":netpulse_core::store::now(),"successes":2,"failures":0,"timeouts":0,"note":"Synthetic UI fixture"})).unwrap();
- store.add_measurement("mtu",&serde_json::json!({"suggested_mtu":1400,"estimate":true,"target":"1.1.1.1","timestamp":netpulse_core::store::now()})).unwrap();
+ store.record_profile_latency(&serde_json::json!({"profile_id":profiles[2].id,"method":"proxy_https_rtt","avg_ms":42.5,"timestamp":netpulse_core::store::now(),"successes":2,"failures":0,"timeouts":0,"note":"Synthetic UI fixture"})).unwrap();
+ store.log("INFO","Core","fixture","RuntimeOutput","Synthetic core log entry for UI verification").unwrap();
  store.log("ERROR","Application","fixture","ExampleError","Пример ошибки для проверки кодировки").unwrap();
  println!("{}",dir.display());
 }

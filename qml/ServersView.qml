@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "LatencyText.js" as LatencyText
 
 ColumnLayout {
     id: view
@@ -10,12 +11,19 @@ ColumnLayout {
     property var collapsedGroups: ({})
     property var serverContext: ({})
     property var subscriptionContext: ({})
+    readonly property var ranking: appWindow.job && appWindow.job.kind === "best_server" ? appWindow.job : null
     readonly property bool latencyBusy: appWindow.busy("start_latency") || !!appWindow.diagnosticRunning || !!(appWindow.job && appWindow.job.running)
     signal addRequested()
     spacing: 14
 
     function tr(ru, en) { return appWindow.tr(ru, en) }
     function groupKey(group) { return group.id || "standalone" }
+    function serverCountText(count) {
+        var units = count % 10, teens = count % 100
+        var suffix = teens >= 11 && teens <= 14 ? "серверов"
+            : units === 1 ? "сервер" : units >= 2 && units <= 4 ? "сервера" : "серверов"
+        return tr(count + " " + suffix, count + (count === 1 ? " server" : " servers"))
+    }
     function toggleGroup(group) {
         var next = Object.assign({}, collapsedGroups), key = groupKey(group)
         next[key] = !next[key]
@@ -32,7 +40,7 @@ ColumnLayout {
         return appWindow.subscriptions.some(function(sub) { return sub.id === profile.subscription_id && sub.config_locked })
     }
     function latency(profile) {
-        return profile.latency_ms === null || profile.latency_ms === undefined ? "—" : Math.round(profile.latency_ms) + " ms"
+        return LatencyText.format(profile.latency_ms, profile.latency_status, appWindow.prefs.language === "en")
     }
 
     Input {
@@ -70,6 +78,25 @@ ColumnLayout {
         text: view.tr("Добавьте подписку или ссылку на сервер", "Add a subscription or server link")
         color: view.appWindow.mutedColor
     }
+    RowLayout {
+        Layout.fillWidth: true
+        visible: !!view.ranking && (view.ranking.running || !!view.ranking.error)
+        Label {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            text: !view.ranking ? "" : view.ranking.error ? view.ranking.error.message
+                : view.tr("Выбор сервера", "Selecting a server") + " · " + view.ranking.completed + " / " + view.ranking.total
+            color: view.appWindow.mutedColor
+        }
+        ActionButton {
+            appWindow: view.appWindow
+            visible: !!view.ranking && view.ranking.running
+            text: view.tr("Отменить", "Cancel")
+            enabled: !view.appWindow.busy("cancel_diagnostic")
+            onClicked: view.appWindow.call("cancel_diagnostic", {id: view.appWindow.diagnosticId})
+        }
+    }
 
     Repeater {
         model: view.appWindow.serverGroups()
@@ -90,6 +117,7 @@ ColumnLayout {
                 spacing: 0
 
                 RowLayout {
+                    objectName: "subscriptionHeader"
                     Layout.fillWidth: true
                     Layout.margins: 12
                     spacing: 10
@@ -128,9 +156,17 @@ ColumnLayout {
                             elide: Text.ElideRight
                         }
                     }
+                    SubscriptionUsage {
+                        appWindow: view.appWindow
+                        visible: !!groupCard.modelData.id
+                        usage: groupCard.modelData.usage || null
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 316
+                        Layout.maximumWidth: 390
+                    }
                     Label {
                         objectName: "subscriptionServerCount"
-                        text: groupCard.modelData.total_count
+                        text: view.serverCountText(groupCard.modelData.total_count)
                         color: view.appWindow.textColor
                         font.pixelSize: 11
                         horizontalAlignment: Text.AlignHCenter
@@ -139,30 +175,96 @@ ColumnLayout {
                         leftPadding: 6; rightPadding: 6
                         background: Rectangle { radius: 5; color: view.appWindow.bgColor; border.color: view.appWindow.borderColor }
                         ToolTip.visible: countHover.hovered
-                        ToolTip.text: view.tr("Всего серверов: ","Total servers: ")+text+view.tr(" · Показано: "," · Shown: ")+groupCard.modelData.items.length
+                        ToolTip.text: view.tr("Всего серверов: ","Total servers: ")+groupCard.modelData.total_count+view.tr(" · Показано: "," · Shown: ")+groupCard.modelData.items.length
                         HoverHandler { id: countHover }
                     }
                     ActionButton { appWindow: view.appWindow;
                         visible: !!groupCard.modelData.id
                         objectName: "subscriptionRefresh"
-                        text: "↻"
+                        text: view.tr("Обновить подписку", "Refresh subscription")
                         implicitWidth: 36
                         implicitHeight: 34
                         leftPadding: 4
                         rightPadding: 4
                         enabled: !view.appWindow.busy("update_subscription")
-                        ToolTip.text: view.tr("Обновить подписку", "Refresh subscription")
+                        ToolTip.text: text
+                        contentItem: Item {
+                            Canvas {
+                                objectName: "subscriptionRefreshIcon"
+                                anchors.centerIn: parent
+                                width: 18
+                                height: 18
+                                property color ink: view.appWindow.textColor
+                                onInkChanged: requestPaint()
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    ctx.strokeStyle = ink
+                                    ctx.lineWidth = 1.7
+                                    ctx.lineCap = "round"
+                                    ctx.lineJoin = "round"
+                                    ctx.beginPath()
+                                    ctx.arc(9, 9, 5.5, Math.PI * 0.25, Math.PI * 1.85)
+                                    ctx.stroke()
+                                    ctx.beginPath()
+                                    ctx.moveTo(14, 3.2)
+                                    ctx.lineTo(14, 6.6)
+                                    ctx.lineTo(10.6, 6.6)
+                                    ctx.stroke()
+                                }
+                            }
+                        }
                         onClicked: view.appWindow.call("update_subscription", {id: groupCard.modelData.id})
                     }
                     ActionButton { appWindow: view.appWindow;
+                        id: pingAction
                         objectName: "subscriptionPing"
-                        text: "◴"
-                        implicitWidth: 36
+                        text: view.tr("Пинг", "Ping")
+                        implicitWidth: implicitContentWidth + leftPadding + rightPadding
                         implicitHeight: 34
-                        leftPadding: 4
-                        rightPadding: 4
+                        leftPadding: 8
+                        rightPadding: 8
                         enabled: !view.latencyBusy && groupCard.modelData.total_count > 0
-                        ToolTip.text: view.tr("Проверить пинг серверов подписки", "Test subscription server latency")
+                        ToolTip.text: groupCard.modelData.id
+                            ? view.tr("Проверить пинг серверов подписки", "Test subscription server latency")
+                            : view.tr("Проверить пинг отдельных серверов", "Test latency for standalone servers")
+                        Accessible.name: ToolTip.text
+                        contentItem: Item {
+                            implicitWidth: pingContent.implicitWidth
+                            implicitHeight: pingContent.implicitHeight
+                            Row {
+                                id: pingContent
+                                anchors.centerIn: parent
+                                spacing: 5
+                                Canvas {
+                                    width: 15
+                                    height: 15
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    property color ink: view.appWindow.textColor
+                                    onInkChanged: requestPaint()
+                                    onPaint: {
+                                        var ctx = getContext("2d")
+                                        ctx.clearRect(0, 0, width, height)
+                                        ctx.strokeStyle = ink
+                                        ctx.lineWidth = 1.4
+                                        ctx.lineCap = "round"
+                                        ctx.beginPath()
+                                        ctx.arc(7.5, 9, 5.5, Math.PI * 0.9, Math.PI * 2.1)
+                                        ctx.stroke()
+                                        ctx.beginPath()
+                                        ctx.moveTo(7.5, 9)
+                                        ctx.lineTo(10, 6.5)
+                                        ctx.stroke()
+                                    }
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: pingAction.text
+                                    font: pingAction.font
+                                    color: view.appWindow.textColor
+                                }
+                            }
+                        }
                         onClicked: view.testProfiles(view.subscriptionProfiles(groupCard.modelData))
                     }
                     ActionButton { appWindow: view.appWindow;
@@ -174,22 +276,6 @@ ColumnLayout {
                         rightPadding: 4
                         ToolTip.text: view.tr("Действия с подпиской", "Subscription actions")
                         onClicked: { view.subscriptionContext = groupCard.modelData; subscriptionMenu.popup() }
-                    }
-                }
-                Rectangle {
-                    visible: !!groupCard.modelData.id
-                    Layout.fillWidth: true
-                    implicitHeight: usageView.implicitHeight + 20
-                    color: view.appWindow.light ? "#f7f8fc" : "#121621"
-                    Rectangle { anchors.top: parent.top; width: parent.width; height: 1; color: view.appWindow.borderColor }
-                    SubscriptionUsage {
-                        id: usageView
-                        appWindow: view.appWindow
-                        usage: groupCard.modelData.usage||null
-                        anchors.verticalCenter: parent.verticalCenter
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.margins: 14
                     }
                 }
                 Repeater {
@@ -275,6 +361,12 @@ ColumnLayout {
     }
     ThemedMenu { appWindow: view.appWindow;
         id: subscriptionMenu
+        ThemedMenuItem {
+            appWindow: view.appWindow
+            text: view.tr("Авто · выбрать лучший сервер", "Auto · select best server")
+            enabled: !view.latencyBusy && !view.appWindow.busy("start_best_server") && view.subscriptionProfiles(view.subscriptionContext).length > 0
+            onTriggered: view.appWindow.selectBestServer(view.subscriptionContext.id)
+        }
         ThemedMenuItem { appWindow: view.appWindow; text: view.tr("Настройки подписки", "Subscription settings"); onTriggered: view.appWindow.editSubscription(view.subscriptionContext) }
         ThemedMenuItem { appWindow: view.appWindow; text: view.tr("Обновить", "Refresh"); enabled: !view.appWindow.busy("update_subscription"); onTriggered: view.appWindow.call("update_subscription", {id: view.subscriptionContext.id}) }
         ThemedMenuItem { appWindow: view.appWindow;

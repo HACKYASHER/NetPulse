@@ -126,6 +126,12 @@
     "notices": "licenses\\retained-backend\\const-oid-0.10.2"
   },
   {
+    "name": "constant_time_eq",
+    "version": "0.6.2",
+    "checksum": "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7",
+    "notices": "licenses\\retained-backend\\constant_time_eq-0.6.2"
+  },
+  {
     "name": "core-foundation",
     "version": "0.10.1",
     "checksum": "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6",
@@ -1009,9 +1015,9 @@
   },
   {
     "name": "typed-path",
-    "version": "0.12.3",
-    "checksum": "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e",
-    "notices": "licenses\\retained-backend\\typed-path-0.12.3"
+    "version": "0.13.0",
+    "checksum": "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e",
+    "notices": "licenses\\retained-backend\\typed-path-0.13.0"
   },
   {
     "name": "typenum",
@@ -1243,9 +1249,9 @@
   },
   {
     "name": "zip",
-    "version": "9.0.4",
-    "checksum": "a954114b47a54df49f83d2722814e86b23d4bb1b54a1b90fb7d92b41619ddc22",
-    "notices": "licenses\\retained-backend\\zip-9.0.4"
+    "version": "9.9.0",
+    "checksum": "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9",
+    "notices": "licenses\\retained-backend\\zip-9.9.0"
   },
   {
     "name": "zlib-rs",

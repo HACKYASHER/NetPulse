@@ -32,6 +32,11 @@ mod tests {
             min_ms: None,
             avg_ms: None,
             max_ms: None,
+            status: if samples.is_empty() {
+                crate::model::LatencyStatus::Failed
+            } else {
+                crate::model::LatencyStatus::Success
+            },
             successes: samples.len(),
             timeouts: 0,
             failures: 0,

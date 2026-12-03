@@ -9,6 +9,10 @@
       {
         "name": "id",
         "type": "String"
+      },
+      {
+        "name": "protected",
+        "type": "Option<bool>"
       }
     ]
   },
@@ -365,15 +369,6 @@
     ]
   },
   {
-    "method": "start_speed",
-    "parameters": [
-      {
-        "name": "request",
-        "type": "netpulse_core::diagnostics::SpeedRequest"
-      }
-    ]
-  },
-  {
     "method": "current_diagnostic",
     "parameters": []
   },
@@ -431,6 +426,10 @@
     ]
   },
   {
+    "method": "release_kill_switch",
+    "parameters": []
+  },
+  {
     "method": "read_application_catalog",
     "parameters": []
   },
@@ -471,7 +470,12 @@
   },
   {
     "method": "public_ips",
-    "parameters": []
+    "parameters": [
+      {
+        "name": "include_direct",
+        "type": "Option<bool>"
+      }
+    ]
   },
   {
     "method": "install_engine",
@@ -551,6 +555,10 @@
       {
         "name": "samples",
         "type": "u8"
+      },
+      {
+        "name": "subscription_id",
+        "type": "Option<String>"
       }
     ]
   },

@@ -2,9 +2,9 @@
   "roots": [
     {
       "name": "sing-box",
-      "tag": "v1.14.4",
-      "file": "sing-box-v1.14.4-source.tar.gz",
-      "sha256": "0958ccd23b1ea9a141d715d15478b1e040fd04bcca19d8ff5529636b1b753e18",
+      "tag": "v1.14.7",
+      "file": "sing-box-v1.14.7-source.tar.gz",
+      "sha256": "f8f226d3facdb90f93e6b1d5a134e5cdb495a201e92a35a5e30386c4eadd12be",
       "repository": "https://github.com/SagerNet/sing-box"
     },
     {
@@ -144,10 +144,10 @@
     },
     {
       "module": "github.com/database64128/tfo-go/v2",
-      "version": "v2.3.2",
-      "h1": "h1:UhZMKiMq3swZGUiETkLBDzQnZBPSAeBMClpJGlnJ5Fw=",
-      "archive": "414ac84ac38c7ec5d47bea004840bc595cde545728b5c3090177e0749e5d28a0.zip",
-      "sha256": "4904e23e365ed31913ef986cda7833140702e6aeb27fc341f0e35aac0fe89c69"
+      "version": "v2.4.2",
+      "h1": "h1:qpOgakBbvU0gqCZG4eL9q40OvKr/jAItkmkoTGU55fs=",
+      "archive": "cfb2040d8e3877813795009c9d99ac3e2ad7015af8aa9973d33be80d289f869d.zip",
+      "sha256": "a56a735e2b688711927ebc1478d31ea6f668058e5ba0e918f279957bb034059e"
     },
     {
       "module": "github.com/dblohm7/wingoes",
@@ -459,10 +459,10 @@
     },
     {
       "module": "github.com/metacubex/utls",
-      "version": "v1.8.7",
-      "h1": "h1:Cp+yWkNTFkSihETgGWq34hlVFds5HpYWVOR1xovUVTs=",
-      "archive": "bd08b47093b44b9bef6334c01ed17515335dd73a3a6a9ed49aa23717b2b94b99.zip",
-      "sha256": "2c29de950b4778b9d47b0a3cb02b8a50766c2cc3de622a5f12fdf9f5a785711e"
+      "version": "v1.9.0-alpha.1",
+      "h1": "h1:0tE4Pi5eoGnhEvS+ZZvVhEpZh5Ugo2nDQM+69g4SFaM=",
+      "archive": "cc94a86b45b1b15f7df84bfc5d9323eee43647410e7538b1b57cddf59c8fc756.zip",
+      "sha256": "b32303fe55b884381434012686268d8808726a2cf7a704a606a9f91b52a13f05"
     },
     {
       "module": "github.com/mholt/acmez/v3",
@@ -606,10 +606,10 @@
     },
     {
       "module": "github.com/sagernet/bbolt",
-      "version": "v0.0.0-20260915102804-500ee1e84832",
-      "h1": "h1:KDXMGbzqLmDdKcld0T3wuMuqf1iezZq+DemgtZ/vhtQ=",
-      "archive": "ac79227902aed3bb52aae8aa442c242f7b26fd8daae78b2e7d8e7b3634e33bee.zip",
-      "sha256": "851d37235ef87da3f68204dbcba165fe6e2de1264a5328b0df72f2e34c8dec05"
+      "version": "v0.0.0-20261124060517-2ab7bd6d2bff",
+      "h1": "h1:A3yzdwayzHZ9VW0HxDGar0T0XRzNZT6GZFxVFmcOXPs=",
+      "archive": "8e43b4cda954b605871e86ed6917bef4f83dc3f87fb846d35721925de74b341c.zip",
+      "sha256": "05c9923b8f45b926d29ddb571015109f8e702a32af9e78a36f000bbd7791be6f"
     },
     {
       "module": "github.com/sagernet/cors",
@@ -620,24 +620,24 @@
     },
     {
       "module": "github.com/sagernet/cronet-go",
-      "version": "v0.0.0-20260912104727-0d28acc44093",
-      "h1": "h1:CsvsLVIli53L6nzgEpyRjjWnRRhTds4D3eh5sEnF5Sw=",
-      "archive": "1152ee0bcdc7ddbf3f1228fd8294d630624b5812736c27ec53ed970b0ced6ea8.zip",
-      "sha256": "f7e101df96b4777c452546bcdd958952f0bc6b6a9ea16917d01b0113a676dfad"
+      "version": "v0.0.0-20261126083600-ccefd17767e7",
+      "h1": "h1:6CgKRtLYPHoiXcOHomImjCpyp11CkdS7ldu/kDdiwZY=",
+      "archive": "77d3aac611e4004ea46d4845fd20aebac4754643f741ad7356de83aa69352f45.zip",
+      "sha256": "b3c13bca88ae8f1b518c7a30f37412f111a5fd237cdb31609a5e562e8c1e9122"
     },
     {
       "module": "github.com/sagernet/cronet-go/all",
-      "version": "v0.0.0-20260912104727-0d28acc44093",
-      "h1": "h1:1lRUqrLcBz0Q0r/xvyiXS5hZwH5pOq6Lwb4dqbSqJfs=",
-      "archive": "3915c35175b3ed3384c1d12c12c0bb87ae6559f3faeb2ff0dec18d42ea298deb.zip",
-      "sha256": "b53adbda07244e36d5e9a302d28a322fc652045f7fb537eb243e87730e688f24"
+      "version": "v0.0.0-20261126083600-ccefd17767e7",
+      "h1": "h1:iemU7kKFU+LBCA0YfIWqXQ32FUqLFAbRlkWPkmsmxOU=",
+      "archive": "28a78ea8318299a24403f020c25889fe293c95da6d8f5bfbb9a86561c431eceb.zip",
+      "sha256": "7d2c0a7c26c7ef772e3eebfaa477383b946e80079afe1dcb1111b37930ee98fc"
     },
     {
       "module": "github.com/sagernet/cronet-go/lib/windows_amd64",
-      "version": "v0.0.0-20260912104006-c10c03c318db",
-      "h1": "h1:fKs7KaruaDhStaiYpaqMQXDCmAc4YmNLI/pBkPYvwH8=",
-      "archive": "f2a01f7d5db19ad0005bfabe7acf420a14395d90a884a9fb388f6b653489f364.zip",
-      "sha256": "db2e4ea2553df4f82adffeb7772ae4edc0bdbc7c1e656c2fc7f64ca20b58a248"
+      "version": "v0.0.0-20261126082848-2767273ce7ab",
+      "h1": "h1:FTyApOncJlVBQZGTK31zcjq8z7SngapwmdZJnCTdDDU=",
+      "archive": "54abd9e6fcc5ad6605d972f6436638f408907edee4a7ed3d0e3747b24ea81bf9.zip",
+      "sha256": "574a5c2433278e7b7f7beb4c887d79c7fa1abf21a454daecfa0c4f6304af51fa"
     },
     {
       "module": "github.com/sagernet/fswatch",
@@ -662,52 +662,52 @@
     },
     {
       "module": "github.com/sagernet/quic-go",
-      "version": "v0.61.0-sing-box-mod.12",
-      "h1": "h1:9/USaaiONHFeqBePb+4C/A0MBM2dmxED49UGBpHLHS4=",
-      "archive": "b75c3cd977ee888c8d5206fe03d765f745e0902f5992c0e99afd20ede570c2af.zip",
-      "sha256": "8629241e0de0e90c52eb51835925eb41fe525e933022ba28bc7b54ec9e29109b"
+      "version": "v0.61.0-sing-box-mod.16",
+      "h1": "h1:lbYSW7JcDaNnBKIc6x4c8FHGrQXQ9i5DuYXQrzbe5QA=",
+      "archive": "7b0fb98ca670bb4459383c833530fd11a9fe751acc353cbc4ab42ec2af4385be.zip",
+      "sha256": "b5f087a86458abe7d10da24a9ba681994f7396a60e5817c354e359f607a8f287"
     },
     {
       "module": "github.com/sagernet/sing",
-      "version": "v0.9.7-0.20261023115459-5dc452e537bf",
-      "h1": "h1:qWlGERjsI0F1I9e1W5Z/ARk/9KEN7xIas6e2QHEypUM=",
-      "archive": "662fb0208d8133c467f7b15492172827fc6651905cde618f8ceda3f46284af74.zip",
-      "sha256": "1aeff50174f020b86dfc3444a365bb2f5fcef5f0338c02764ada5f64a7afa4dd"
+      "version": "v0.9.7-0.20261130041537-fdbcdfd4788f",
+      "h1": "h1:RulJqs59FFyEs2pPprr1++pseyFbg/FEasLPAmq6ap4=",
+      "archive": "9b0c72c28233a7458344d797086d0cae4f51a342a87186d11e7cfb2436bf8d58.zip",
+      "sha256": "5e3c6926475f5fc8cc1026169ab22993478bf90308d2e21fe30e559c5e50ab4c"
     },
     {
       "module": "github.com/sagernet/sing-cloudflared",
-      "version": "v0.1.4-0.20261021152903-2d40d788fcf6",
-      "h1": "h1:cedQ/AnIVZXNS0RbV5E6xXbLan7Qu8rOj7+B1kvb7fs=",
-      "archive": "a62a6bf2a7932998179b5f6b02204ae79db0d8f40687aafa1fa54df6a2ac7dff.zip",
-      "sha256": "68e041fdeb085c3f1edad5af9aa4827de26200afd47cf45f3622aac05af7b50a"
+      "version": "v0.1.4-0.20261130041832-2a193a6e353e",
+      "h1": "h1:zKD+YKmsUuHibhrC0R8rdAiovCMYGNNjK/l875uZ2lg=",
+      "archive": "0a3fd9adf8438dd33c9a3af770090a41cb00abff3c9c6d031bace57f82352473.zip",
+      "sha256": "e04189d8bb5dc1580efcbadadb36eca1a3e52827841e2e42ad4f1d16e9006b04"
     },
     {
       "module": "github.com/sagernet/sing-mux",
-      "version": "v0.3.10-0.20260929204512-caf09fe32475",
-      "h1": "h1:aG0DqHEOjax7DyfE1GTAXZotOg3QGVCz3/8rCSua2kg=",
-      "archive": "a721a6d85231733de37e0f5bf1505f15dd2bbef30dea8a644007f33956467200.zip",
-      "sha256": "38c6e7dc80d93082da3cdd62c24b5e2c5e94f9fdb8e73a35353286efab797db7"
+      "version": "v0.3.10-0.20261130041420-bc4e03cf6f04",
+      "h1": "h1:xlWv0DynYUx/8YSRTEmwMndKzwB/42TbACyPNKuFFYw=",
+      "archive": "05bd82908a1281f94e0b88f96ceb6ea6ef313e3303965322c94f6c0f22b671e3.zip",
+      "sha256": "21a2f9087ef34b712cbcab85d3ca4893d4c5dee5b843035d2e341eb9c40c98a3"
     },
     {
       "module": "github.com/sagernet/sing-openconnect",
-      "version": "v0.1.1-0.20260929151225-cbd68c45de58",
-      "h1": "h1:WOPVlvbw3zGl4IzpRcfqB901blgDKuiplVrpptf/TOY=",
-      "archive": "05e9d8428dcb4a68f0fbcbd12518a69595c59e70e30df14fc671efd055fd2537.zip",
-      "sha256": "9111ca5f02f11f99a22f1fc7e8b97b45b7b8af7a233dd3d380948d8344e13840"
+      "version": "v0.1.1-0.20261130041732-0b1d63c5595c",
+      "h1": "h1:/+RGnOFmlwXEjuFB1ThWDa/L4uCM2ScxDe0yL70uvfY=",
+      "archive": "835f78741c77b80917a1736d650d3912d458543b582d8dddf77c1167b418273b.zip",
+      "sha256": "139d3301cd9b400e20d65514c8a9a3240af8e2b39f1f3c743668b557898dfd05"
     },
     {
       "module": "github.com/sagernet/sing-openvpn",
-      "version": "v0.1.1-0.20261020061838-432d37b47c92",
-      "h1": "h1:bMFGGGy7Kp+3ffTfPshTN3vmcyiDJP+ZTNCdP8B4KYo=",
-      "archive": "2e99038d0b61cd5e11edde9a7680add57de07b48e912dd01f20cfd0047e692da.zip",
-      "sha256": "c0732f083a028c0d84a8dc9b05ead912a007955914e152a92a768b7424440578"
+      "version": "v0.1.1-0.20261125120933-494cce526aab",
+      "h1": "h1:EvPC5IZLG3xkq9eCALjDnMc88HI8IGQR9QfmgivE7mE=",
+      "archive": "c870fd798adfd5fa54191121e40f223e8aad61ee12885d4166547f829e989fc5.zip",
+      "sha256": "9a1808dd9982e7986af464f4b147fb4a4add4596ea594a02b99df7a85ac848f3"
     },
     {
       "module": "github.com/sagernet/sing-quic",
-      "version": "v0.7.2-0.20261020082049-7e0a5869a5f4",
-      "h1": "h1:QuhAb8QW0pKYmSvfj/nK91libunBwVJiWb852yidlxI=",
-      "archive": "1eb82d2814586f9331059e5ffa9d5e353004fd26734d075f66f371f4103d8a45.zip",
-      "sha256": "2388d5c5cd8e5768487da19642a848550987efd2398fba6bc55be363767829db"
+      "version": "v0.7.2-0.20261130061349-ffca1ff8aeb0",
+      "h1": "h1:Oc4PALE0jEbB+OBO2gNiku7msKj/Ia/Jnkap0xNFixs=",
+      "archive": "26d72af1b16893b3c0ac77c17a57fdb593b2ba5cb1782b66b959b53eaf16e143.zip",
+      "sha256": "ebdd57514c52b2a05abe99acf865839f662be76291da26dcbc770479ca66a632"
     },
     {
       "module": "github.com/sagernet/sing-shadowsocks",
@@ -718,31 +718,31 @@
     },
     {
       "module": "github.com/sagernet/sing-shadowsocks2",
-      "version": "v0.2.2-0.20260929152114-a69d1086332b",
-      "h1": "h1:VH65QNqSHat2b+N3Rlzo5Qe44gRmQGwzY5atuy3D0A8=",
-      "archive": "108718e0b32569391e3e18b6621eb3442cbe0380f9e2364aea138b0902902803.zip",
-      "sha256": "9cabba1c449cb3f5280ea1a89240849d894123ad7fac2e2272819b35fde5cf8d"
+      "version": "v0.2.2-0.20261130040933-46f0d2cda3d6",
+      "h1": "h1:tsAY2wJFtiHSz43b/xomPtZ1C0EIRWPyz40ihbVkBts=",
+      "archive": "73e681eb355331d89348b608c48074a4b33a20fb272b551db2071f00c5366093.zip",
+      "sha256": "db8d053cd0d970942fe23752667f38e667da0bf268ae2d54f3cd57beea4f26bc"
     },
     {
       "module": "github.com/sagernet/sing-shadowtls",
-      "version": "v0.2.2-0.20260928201441-a9c0127d5c99",
-      "h1": "h1:l/tdZjaoDp3iqEG4NVrFHtphy1+Qjt9bpWAgNbF8iGg=",
-      "archive": "3137cdbb1a99438f3f05264c4a2db41adcd1f17c76b29f1d8d040cfa97377603.zip",
-      "sha256": "a728d8e8394b096fdbe8ac28e0076017321edfe9000f61e17c43e9d30781e5e4"
+      "version": "v0.2.2-0.20261130041900-48a23e99c5db",
+      "h1": "h1:dnRMVU7O6mcCe+NG7mQ2qefFfGrJ6XPkALBgKZpGcKg=",
+      "archive": "a98d6f51959543ce7b8157d84e07362bc64544917346be2481afafdfac1cf25f.zip",
+      "sha256": "ad378bbb95c754adc14019ff7578119d702189b37e078f5a8dae9037a0e1a390"
     },
     {
       "module": "github.com/sagernet/sing-snell",
-      "version": "v0.0.0-20260904135315-bc5a12ac736f",
-      "h1": "h1:tbTCI+iis5sTmua7a6Q7vebcSRURok/LGgnEafnQAsc=",
-      "archive": "4eadd0ccbade7aba2b326e1ed485336c3ab36334b7943d095133c95da55d8639.zip",
-      "sha256": "3f2602328866e0262ca1c302702c7a9b0e62d8f320fdbbc18c896d302e25d6ba"
+      "version": "v0.0.0-20261130040758-408285b2f496",
+      "h1": "h1:ZUGbEh1Kvhsv9rwc7usnGFClhcyn3irbP7/13yJa1k4=",
+      "archive": "f517cf6c2b67c959763ceb940c201df3643100f9c2106dcf6046fd739e5f9593.zip",
+      "sha256": "337d421f46ba65ce10e67538a84cd86b2b4b555aa14c36e2f7837c94d2c7ce2d"
     },
     {
       "module": "github.com/sagernet/sing-tun",
-      "version": "v0.9.7-0.20261023115432-040db71fcd33",
-      "h1": "h1:0+op+qbxh/M/JsqIG8tkEwPM+5pZtBeicf1ciMxp4OI=",
-      "archive": "9718a43e1ac29edc548ff9fbdcb80ba960f4e496869f7edc269f663f7f48f65f.zip",
-      "sha256": "f100d921073f3c8068b45d374517084b9cb3b4915c5304db2b7da971e11384ed"
+      "version": "v0.9.7-0.20261130044644-dcdf1d3ba7de",
+      "h1": "h1:4S0YeF7bzu0Z/zan3ghR5X22tVKpnJ+HH60qWs4g02U=",
+      "archive": "d7b622f65d51a522d016e5814d581c49251c1ba54def7a39122de4b21a058402.zip",
+      "sha256": "9fda8cf7c2d995d0edcd862dbd6862f542050887a08847de27d7c86aa57f8b7c"
     },
     {
       "module": "github.com/sagernet/sing-usbip",
@@ -753,10 +753,10 @@
     },
     {
       "module": "github.com/sagernet/sing-vmess",
-      "version": "v0.2.9-0.20261019223527-a0c58542bd9d",
-      "h1": "h1:K93710Sq6/TFl3GVs+NclQ3I+KPXFLluSsUFC0Sm0N8=",
-      "archive": "65d794293953b802802e7dfca4fcb3a980e3ea92494c13cfbad8749deed6f769.zip",
-      "sha256": "b1ed0cbabfcbf275d7aa1430d157913bc0b4b720e845ffc02a1f18ebf51b0924"
+      "version": "v0.2.9-0.20261130040717-f97239c0f17e",
+      "h1": "h1:jrWUeEsBpvIs3fSVfXUfLy3UbN0jPfgEqZbpptaLTiA=",
+      "archive": "70c0a91865337ad31d31a99a977453fda1e5815095a703775e35caf06c98a73a.zip",
+      "sha256": "e34ad303b502f6b23ec5cc231469e6144d14e1bea76f0788f39bb2920a089b68"
     },
     {
       "module": "github.com/sagernet/smux",
@@ -774,10 +774,10 @@
     },
     {
       "module": "github.com/sagernet/wireguard-go",
-      "version": "v0.0.8-0.20261022215841-e4d85ef2ed38",
-      "h1": "h1:VruOdZAjG+nQi//y9YYL8Pf18+SymIkzBoxNt5gUzuY=",
-      "archive": "4b6f3a3b5d6a53a69c21ce4d2992b78d8895ed24903e7a1845c32761940256b5.zip",
-      "sha256": "15a63e48271cb99f96604f0408eb83557c4a0ca88c3a2f558d79dc87234933c7"
+      "version": "v0.0.8-0.20261125120826-afd160a056dc",
+      "h1": "h1:ZRkrL6O1dSoCQxYY1URAMyyNZEuomM7DpAYJtpenG18=",
+      "archive": "ff320f8b80461959aa4b8a0a18e42058f75d851e31b11ffdf8fa59ebf8c528b6.zip",
+      "sha256": "8ed2b9fe0f2d5b76e9434cf070df8099ae470998acd923bcfe17469bd2ed10b5"
     },
     {
       "module": "github.com/sagernet/ws",
@@ -963,10 +963,10 @@
     },
     {
       "module": "golang.org/x/crypto",
-      "version": "v0.54.0",
-      "h1": "h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=",
-      "archive": "a02127aa55ad93946e6194c25b3adfaa237ce1fd8efb766c767ec3caa322a235.zip",
-      "sha256": "ecf4030c1c6b55b897826b95f01d7416cf2785b4675b0f9ac218ddf754a03abb"
+      "version": "v0.55.0",
+      "h1": "h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=",
+      "archive": "b51318a5f09d656708edfa84c539595393389ea1119f58b21dd45de5c65964ea.zip",
+      "sha256": "0660bba47b3643fe1beb1b97af93b6a4d2bf2ed069d9e52a2b1bdf6f17cf3e79"
     },
     {
       "module": "golang.org/x/crypto",
@@ -998,17 +998,17 @@
     },
     {
       "module": "golang.org/x/mod",
-      "version": "v0.37.0",
-      "h1": "h1:vF1DjpVEshcIqoEaauuHebaLk1O1forxjxBaVn884JQ=",
-      "archive": "84892de4fc2cf60a1130fa9f8e8bfde0f979daba6bd379ff0d9eb0491dda6f61.zip",
-      "sha256": "91e8e4e9b74a8706dae808b66538d4ab22befd00c11f34134eb97ff572d52e85"
+      "version": "v0.38.0",
+      "h1": "h1:MECBjubtXD7yj4HrhIUcywNaGeNVUdfVnxmPajOk4yk=",
+      "archive": "2ed08387598c0cf053702abcd97adeca00e4d38ba6fbe6a0ec38ee63bd56dc27.zip",
+      "sha256": "b19d1a19527f75bf148198b44be37784f7d7d22597b46e260bf22d1b320fe12c"
     },
     {
       "module": "golang.org/x/net",
-      "version": "v0.57.0",
-      "h1": "h1:K5+3DljvIuDG9/Jv9rvyMywYNFCQ9RSUY6OOTTkT+tE=",
-      "archive": "249afe93c89fea2738a21be9ca9f3f72a8e8f86e38f869fa8182d3fbfbd8bea7.zip",
-      "sha256": "f8d652c629374b43846ef4f2efd419e8d1c81779eb728306d09f0de1cc1bab80"
+      "version": "v0.58.0",
+      "h1": "h1:ynWG7rqYi4ccpTEuPZ2QGWHktVEM9DMCj9yzDE0Q7To=",
+      "archive": "4e8349f3905a88b19afd444c19d733fb9fd9de1417de8ec7c3e549f18724b21b.zip",
+      "sha256": "aa78bbf8d55db3e6995630165e2bcd7dce6d0b8831c166fa03b80ac94fb650e7"
     },
     {
       "module": "golang.org/x/net",
@@ -1040,13 +1040,6 @@
     },
     {
       "module": "golang.org/x/sys",
-      "version": "v0.47.0",
-      "h1": "h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=",
-      "archive": "dc957412cc909276320f70037599d72891e1f71a764e36c332bace8e873c07d2.zip",
-      "sha256": "cdac013ddced0262926ec29ffcda645da39670e61c7e5b761e572b6b1809bb1b"
-    },
-    {
-      "module": "golang.org/x/sys",
       "version": "v0.49.0",
       "h1": "h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA=",
       "archive": "1e7b1aaf85f9116b3cf987163aeaa64c0c26a202b5997b73d2fa26ed679465c6.zip",
@@ -1061,10 +1054,10 @@
     },
     {
       "module": "golang.org/x/text",
-      "version": "v0.40.0",
-      "h1": "h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=",
-      "archive": "fc76a9419522a8142272483863b4566a4ad0ceeef797748a572cd1d784451f0a.zip",
-      "sha256": "07757384728d0f52dd85c1f3f163405e6396b2b0fb7eb7d6b610f2a711d69ee3"
+      "version": "v0.41.0",
+      "h1": "h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=",
+      "archive": "7ed23dec1da49410ed6cc36169daa76432a442e898564e679e9c644c7bc44837.zip",
+      "sha256": "e63f35daaae749d0ffff97a295ad8f4837a662938a46b7a87f18a88e85a5cbf9"
     },
     {
       "module": "golang.org/x/text",

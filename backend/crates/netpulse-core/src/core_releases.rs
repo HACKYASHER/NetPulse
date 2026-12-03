@@ -267,17 +267,23 @@ fn component(bytes: &[u8], engine: &str, name: &str) -> Result<Option<Vec<u8>>> 
             .ok_or_else(invalid)?;
         format!("{prefix}/{name}")
     };
-    let mut file = match archive.by_name(&expected) {
+    let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
+    let file = match archive.by_name_with_options(&expected, options) {
         Ok(file) => file,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
         Err(_) => return Err(invalid()),
     };
-    if file.size() > 160 * 1024 * 1024 {
+    const LIMIT: u64 = 160 * 1024 * 1024;
+    if !file.is_file() || file.is_symlink() || file.size() > LIMIT {
         return Err(invalid());
     }
     let mut result = Vec::new();
-    file.read_to_end(&mut result)
+    let expected_size = file.size();
+    file.take(LIMIT + 1).read_to_end(&mut result)
         .map_err(|e| Error::io("core-extract", e))?;
+    if result.len() as u64 != expected_size {
+        return Err(invalid());
+    }
     Ok(Some(result))
 }
 pub fn approval(directory: &Path, engine: &str) -> Result<Option<Approval>> {
@@ -307,15 +313,18 @@ pub fn verify_custom(path: &Path, engine: &str) -> Result<bool> {
             "Installed engine hash changed",
         ));
     }
-    if engine == "sing-box"
-        && record.dll_sha256.is_none()
-        && hash(&path.with_file_name("libcronet.dll"))? != crate::engine::CRONET_SHA256
-    {
-        return Err(Error::new(
-            "CoreHashMismatch",
-            "core-verify",
-            "An unapproved engine DLL cannot be loaded",
-        ));
+    if engine == "sing-box" && record.dll_sha256.is_none() {
+        let digest = hash(&path.with_file_name("libcronet.dll"))?;
+        if !matches!(
+            digest.as_str(),
+            crate::engine::CRONET_SHA256 | crate::engine::PREVIOUS_CRONET_SHA256
+        ) {
+            return Err(Error::new(
+                "CoreHashMismatch",
+                "core-verify",
+                "An unapproved engine DLL cannot be loaded",
+            ));
+        }
     }
     if let Some(expected) = record.dll_sha256
         && hash(&path.with_file_name("libcronet.dll"))? != expected
@@ -332,7 +341,7 @@ pub fn version(directory: &Path, engine: &str) -> String {
     if let Ok(Some(record))=approval(directory,engine) {return record.release.tag.trim_start_matches('v').into();}
     let path=directory.join(if engine=="xray" {"xray.exe"} else {"sing-box.exe"});
     let Ok(digest)=hash(&path) else {return "—".into();};
-    let known=if engine=="xray" {vec![(crate::runtime::XRAY_SHA256,crate::runtime::XRAY_VERSION),(crate::runtime::PREVIOUS_BUNDLED_XRAY_SHA256,"26.10.31"),("c77a00eb84fb93ae044c2d771a1cabcc033b81e487253fbc35b12df6879c1e15","26.10.21"),("a743b8c2ce49cb33d6c1cf764c780bf1a475d746ad7485e7c3fcfe6458511c92","26.10.17"),("15c2d007954ac53ba69b80ec91242786b3c0b71d52649165b4ca1d5cc96ef8f1","26.3.27")]} else {vec![(crate::engine::ENGINE_SHA256,crate::engine::ENGINE_VERSION),("8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9","1.14.4"),("5c19bb3f8c12d4e85b3d47fe63123a7624b314b58dd7a8e32f51004f1c4d2faf","1.14.3")]};
+    let known=if engine=="xray" {vec![(crate::runtime::XRAY_SHA256,crate::runtime::XRAY_VERSION),(crate::runtime::PREVIOUS_BUNDLED_XRAY_SHA256,"26.10.31"),("c77a00eb84fb93ae044c2d771a1cabcc033b81e487253fbc35b12df6879c1e15","26.10.21"),("a743b8c2ce49cb33d6c1cf764c780bf1a475d746ad7485e7c3fcfe6458511c92","26.10.17"),("15c2d007954ac53ba69b80ec91242786b3c0b71d52649165b4ca1d5cc96ef8f1","26.3.27")]} else {vec![(crate::engine::ENGINE_SHA256,crate::engine::ENGINE_VERSION),(crate::engine::PREVIOUS_ENGINE_SHA256,"1.14.4"),("5c19bb3f8c12d4e85b3d47fe63123a7624b314b58dd7a8e32f51004f1c4d2faf","1.14.3")]};
     known.iter().find(|(sha,_)|*sha==digest).map(|(_,v)|v.to_string()).unwrap_or_else(||"—".into())
 }
 pub fn authenticated_approvals(directory: &Path) -> Result<Vec<Approval>> {

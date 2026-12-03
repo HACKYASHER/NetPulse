@@ -334,6 +334,39 @@ mod tests {
             "CoreRollbackInvalid"
         );
     }
+
+    #[test]
+    #[ignore = "Requires the official current and previous sing-box bundles; uses isolated data"]
+    fn previous_official_sing_box_upgrades_and_rolls_back_as_a_pair() {
+        let resources = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let current = std::path::PathBuf::from(std::env::var_os("NETPULSE_TEST_ENGINE").unwrap());
+        let previous =
+            std::path::PathBuf::from(std::env::var_os("NETPULSE_TEST_PREVIOUS_ENGINE").unwrap());
+        let xray = std::path::PathBuf::from(std::env::var_os("NETPULSE_TEST_XRAY").unwrap());
+        let runtime = data.path().join("engine");
+        let bundle = resources.path().join("cores");
+        for (executable, directory) in [(current.as_path(), &bundle), (previous.as_path(), &runtime)] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::copy(executable, directory.join("sing-box.exe")).unwrap();
+            std::fs::copy(executable.with_file_name("libcronet.dll"), directory.join("libcronet.dll")).unwrap();
+            std::fs::copy(&xray, directory.join("xray.exe")).unwrap();
+        }
+
+        assert_eq!(crate::core_releases::version(&runtime, "sing-box"), "1.14.4");
+        ensure_bundled(resources.path(), data.path()).unwrap();
+        assert_eq!(crate::core_releases::version(&runtime, "sing-box"), engine::ENGINE_VERSION);
+        assert_eq!(crate::core_releases::hash(&runtime.join("libcronet.dll")).unwrap(), engine::CRONET_SHA256);
+        rollback(data.path()).unwrap();
+        assert_eq!(crate::core_releases::version(&runtime, "sing-box"), "1.14.4");
+        assert_eq!(
+            crate::core_releases::hash(&runtime.join("libcronet.dll")).unwrap(),
+            engine::PREVIOUS_CRONET_SHA256
+        );
+        std::fs::copy(current.with_file_name("libcronet.dll"), runtime.join("libcronet.dll")).unwrap();
+        assert_eq!(engine::verify_engine(&runtime.join("sing-box.exe")).unwrap_err().code, "EngineHashMismatch");
+    }
+
     #[test]
     #[ignore = "Requires pinned runtime fixtures; offline installation only"]
     fn offline_bundle_repair_rollback_and_tamper_detection() {

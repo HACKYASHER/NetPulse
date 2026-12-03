@@ -4,9 +4,9 @@ import argparse, copy, json, os, queue, socket, subprocess, sys, threading, time
 
 ROOT=Path(__file__).resolve().parents[1]
 class Host:
-    def __init__(self,directory):
-        self.process=subprocess.Popen([str(ROOT/'release/NetPulse/netpulsed.exe'),'--stdio',str(directory),'--isolated'],
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=0x08000000)
+    def __init__(self,directory,*,executable=ROOT/'release/NetPulse/netpulsed.exe',cwd=None,env=None):
+        self.process=subprocess.Popen([str(executable),'--stdio',str(directory),'--isolated'],
+            cwd=cwd,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=0x08000000)
         self.messages=queue.Queue();self.serial=0;self.events=[];self.saved={}
         def reader():
             for line in self.process.stdout:
@@ -51,7 +51,7 @@ def run(directory):
         host.process.stdin.write(b'{invalid JSON}\n');host.process.stdin.flush()
         assert host.call('snapshot')['state']=='disconnected'
         checks.append('unknown and malformed requests rejected; channel remains usable')
-        for method in ['manage_service','install_client_update']:
+        for method in ['manage_service','release_kill_switch','install_client_update']:
             assert host.wait(host.send(method))['error']['code']=='VerificationOnly'
         checks.append('isolated sessions reject service maintenance and client installation before argument handling')
         secret='85d01a47-8957-4f0a-afb2-c7896d30792b'
@@ -172,6 +172,8 @@ def run(directory):
         invalid=copy.deepcopy(current);invalid['sniffing']['timeout_ms']=0
         assert host.wait(host.send('save_preferences',preferences=invalid))['error']['code']=='InvalidSniffing'
         assert host.call('bootstrap')['preferences']['sniffing']==current['sniffing']
+        denied=host.wait(host.send('connect',id=profile['id'],protected=True))
+        assert denied['error']['code']=='VerificationOnly'
         host.call('quick_network',tun=False,system_proxy=False)
         checks.append('engine choices persist; invalid choice rolls back; independent modes and Sniffing validate without starting VPN')
         assert host.wait(host.send('start_mtu_tuning',target='https://www.gstatic.com/generate_204',method='https',minimum=1440,maximum=1472,samples=5))['error']['code']=='TunRequired'
@@ -180,6 +182,18 @@ def run(directory):
         ids=[host.send('snapshot') for _ in range(10)]
         assert all(host.wait(id)['result']['state']=='disconnected' for id in ids)
         checks.append('10 concurrent responses correctly correlated')
+        route = host.call('public_ips', include_direct=False)
+        assert route['vpn'] is None and route['direct'] is None
+        assert route['vpn_error'] is None and route['direct_error'] is None
+        checks.append('VPN-only connection details sends no direct request when disconnected')
+        health=host.call('network_health',external=False,monitor=False)
+        assert health['state']=='disconnected'
+        health_rows={check['name']:check for check in health['checks']}
+        assert health_rows['Local TCP IPv4 / Локальный TCP IPv4']['status']=='observed'
+        assert '127.0.0.1' in health_rows['Local TCP IPv4 / Локальный TCP IPv4']['detail']
+        assert '::1' in health_rows['Local TCP IPv6 / Локальный TCP IPv6']['detail']
+        assert health_rows['Clock / Время']['status']=='unknown' and 'VPN HTTPS' not in health_rows
+        checks.append('local health reports IPv4 and IPv6 loopback separately without NTP or VPN requests')
         job=host.call('start_latency',ids=[profile['id']],method='tcp_connect_rtt')
         end=time.monotonic()+30
         while True:
@@ -188,7 +202,7 @@ def run(directory):
             assert time.monotonic()<end
             time.sleep(.1)
         assert len(status['results'])==1
-        assert host.call('diagnostic_history',kind='latency')
+        assert not host.call('diagnostic_history',kind='latency')
         ping_summary=next(p for p in host.call('bootstrap')['profiles'] if p['id']==profile['id'])
         assert ping_summary['latency_method']=='tcp_connect_rtt' and ping_summary['latency_at']
 

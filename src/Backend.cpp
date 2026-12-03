@@ -288,7 +288,7 @@ void Backend::consumeOutput(const QByteArray& bytes) {
         static const QSet<QString> changes{QStringLiteral("connect"), QStringLiteral("disconnect"), QStringLiteral("import_text"), QStringLiteral("import_clipboard"), QStringLiteral("import_file"),
             QStringLiteral("delete_profile"), QStringLiteral("add_subscription"), QStringLiteral("save_subscription"), QStringLiteral("delete_subscription"),
             QStringLiteral("update_subscription"), QStringLiteral("save_preferences"), QStringLiteral("quick_network"), QStringLiteral("quick_ui"),
-            QStringLiteral("select_profile"), QStringLiteral("save_profile_json"), QStringLiteral("save_profile_transport"), QStringLiteral("manage_service"),
+            QStringLiteral("select_profile"), QStringLiteral("save_profile_json"), QStringLiteral("save_profile_transport"), QStringLiteral("manage_service"), QStringLiteral("release_kill_switch"),
             QStringLiteral("restore_data"), QStringLiteral("delete_local_data"), QStringLiteral("activate_core_bundle"), QStringLiteral("update_core"), QStringLiteral("clear_logs"), QStringLiteral("clear_file_logs")};
         if (error.isEmpty() && changes.contains(method)) refreshAfterChange();
         if (method == QStringLiteral("bootstrap") && m_refreshQueued) {

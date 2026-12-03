@@ -1,7 +1,7 @@
 //! Explicit, cancellable diagnostics. Live counters are never speed-test results.
 use crate::{
     Error, Result,
-    model::{Preferences, Profile},
+    model::{LatencyStatus, Preferences, Profile},
     runtime::{RuntimePlan, free_port},
 };
 use serde::{Deserialize, Serialize};
@@ -263,6 +263,7 @@ pub struct LatencyResult {
     pub min_ms: Option<f64>,
     pub avg_ms: Option<f64>,
     pub max_ms: Option<f64>,
+    pub status: LatencyStatus,
     pub successes: usize,
     pub timeouts: usize,
     pub failures: usize,
@@ -341,6 +342,7 @@ pub fn latency_samples_on_route(
         min_ms: None,
         avg_ms: None,
         max_ms: None,
+        status: LatencyStatus::Failed,
         successes: 0,
         timeouts: 0,
         failures: 0,
@@ -379,7 +381,8 @@ pub fn latency_samples_on_route(
         let password = route
             .map(|r| r.password.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let group = if method.starts_with("proxy_https") && route.is_none() {
+        let proxy_method = method.starts_with("proxy_https");
+        let group = if proxy_method && route.is_none() {
             let plan = RuntimePlan::new(
                 &path,
                 &profile,
@@ -394,21 +397,23 @@ pub fn latency_samples_on_route(
         } else {
             None
         };
-        let proxy_port = route
-            .and_then(|r| r.vpn_port)
-            .or_else(|| group.as_ref().map(|(_, port)| *port));
-        let shared_client =
-            if let Some(port) = proxy_port.filter(|_| method.starts_with("proxy_https")) {
-                Some(http(Some(port), &password, Duration::from_secs(4))?)
-            } else {
-                None
-            };
+        let proxy_port = if proxy_method {
+            let port = route.and_then(|r| r.vpn_port)
+                .or_else(|| group.as_ref().map(|(_, port)| *port))
+                .filter(|port| *port != 0)
+                .ok_or_else(|| Error::new(
+                    "ConnectionChanged", "latency-probe",
+                    "Подключение изменилось. Повторите HTTPS-проверку после подключения.",
+                ))?;
+            Some(port)
+        } else {
+            None
+        };
+        let shared_client = proxy_port.map(|port| http(Some(port), &password, Duration::from_secs(4))).transpose()?;
         for _ in 0..samples.clamp(1, 15) {
             cancelled(cancel)?;
             let mut started = Instant::now();
-            let sample: Result<()> = if let Some(port) =
-                proxy_port.filter(|_| method.starts_with("proxy_https"))
-            {
+            let sample: Result<()> = if let Some(port) = proxy_port {
                 let fresh;
                 let client = if prefs.ping_proxy_mode == "keepalive" {
                     shared_client.as_ref().unwrap()
@@ -474,6 +479,12 @@ pub fn latency_samples_on_route(
         result.max_ms = result.samples.iter().copied().reduce(f64::max);
         result.avg_ms = Some(result.samples.iter().sum::<f64>() / result.successes as f64);
     }
+    result.status = LatencyStatus::from_measurement(
+        result.avg_ms.is_some(),
+        result.timeouts as u64,
+        result.failures as u64,
+        result.error.as_ref().map(|error| error.code.as_str()),
+    );
     result
 }
 #[derive(Deserialize, Clone)]
@@ -1019,6 +1030,28 @@ mod tests {
 
 #[cfg(test)]
 mod tcp_fallback_tests {
+ #[test]
+ fn missing_vpn_probe_never_falls_back_to_direct_tcp() {
+     use super::*;
+     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+     listener.set_nonblocking(true).unwrap();
+     let address = listener.local_addr().unwrap();
+     let profile = crate::imports::parse_uri(&format!("socks5://{address}#Fixture")).unwrap();
+     let route = DiagnosticRoute {
+         direct_port: Some(address.port()), vpn_port: None,
+         password: zeroize::Zeroizing::new(String::new()), engine_pid: None,
+     };
+     for method in ["proxy_https_rtt", "proxy_https_head_rtt"] {
+         let result = latency_on_route(
+             profile.clone(), Preferences::default(), PathBuf::new(), method,
+             &AtomicBool::new(false), Some(&route),
+         );
+         assert_eq!(result.successes, 0);
+         assert_eq!(result.error.unwrap().code, "ConnectionChanged");
+         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+     }
+ }
+
  #[test]
  fn inaccessible_address_does_not_hide_an_owned_working_endpoint() {
   let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let target=listener.local_addr().unwrap();

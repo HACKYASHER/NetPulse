@@ -1,9 +1,11 @@
 //! Narrow local IPC to the Windows service. No paths, shell commands, or raw configs.
 use crate::{
     Error, Result,
+    kill_switch::{FullTunProtection, LanPermissions, TransportPeer},
     model::{Preferences, Profile},
     routes,
     runtime::{EngineGroup, RuntimePlan},
+    wfp::{BlockRecovery, ConnectionPermit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -201,16 +203,19 @@ pub fn legacy_service_directory() -> Result<PathBuf> { Ok(default_application_di
 /// Accept only the two installer-owned SCM locations while upgrading old clients.
 pub fn protected_directory() -> Result<PathBuf> {
     use windows_service::{service::ServiceAccess,service_manager::{ServiceManager,ServiceManagerAccess}};
-    let canonical=canonical_service_directory()?;
     let manager=ServiceManager::local_computer(None::<&str>,ServiceManagerAccess::CONNECT).map_err(service_error)?;
     let handle=match manager.open_service(SERVICE_NAME,ServiceAccess::QUERY_CONFIG) {
         Ok(h)=>h,
-        Err(windows_service::Error::Winapi(e)) if e.raw_os_error()==Some(1060)=>return Ok(canonical),
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error()==Some(1060)=>return canonical_service_directory(),
         Err(e)=>return Err(service_error(e)),
     };
     let config=handle.query_config().map_err(service_configuration_error)?;
-    let actual=config.executable_path.to_string_lossy();
-    let mut directories=vec![canonical,legacy_service_directory()?,default_application_directory()?.join("service")];
+    service_directory_for_executable(&config.executable_path)
+}
+
+fn service_directory_for_executable(executable: &Path) -> Result<PathBuf> {
+    let actual=executable.to_string_lossy();
+    let mut directories=vec![canonical_service_directory()?,legacy_service_directory()?,default_application_directory()?.join("service")];
     directories.extend(crate::install_paths::previous_roots().into_iter().map(|r|r.join("service")));
     for directory in directories {
         if actual.trim_matches('"').eq_ignore_ascii_case(&directory.join("NetPulseService.exe").to_string_lossy()) {
@@ -280,11 +285,7 @@ pub fn recover_routes() -> Result<()> {
         )
     })?;
     routes::cleanup_owned(&owned)?;
-    if routes::inspect()?
-        .routes
-        .iter()
-        .any(|r| owned.interfaces.iter().any(|i| i.luid == r.luid))
-    {
+    if routes::remaining_owned_interface_routes(&owned, &routes::inspect()?) {
         return Err(Error::new(
             "TunCleanupIncomplete",
             "tun-recovery",
@@ -308,6 +309,7 @@ pub fn elevated_repair(installer:&Path,engine_directory:&Path)->Result<()> {
     elevated_maintenance(installer,engine_directory,true,true,true)
 }
 fn elevated_maintenance(installer:&Path,engine_directory:&Path,install:bool,upgrade:bool,repair:bool)->Result<()> {
+    require_installed_client()?;
     if install {
         let state=installation_status()?;
         if let Some(error)=state.error.filter(|e|matches!(e.code.as_str(),"ServiceRegistrationDamaged"|"ServiceRestartRequired")) { return Err(error); }
@@ -382,10 +384,60 @@ pub fn elevated_stop(installer: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Release a previously journaled block only after an explicit UAC action.
+pub fn elevated_release_protection() -> Result<()> {
+    let state = status()?;
+    if state.protection == ProtectionStatus::Inactive {
+        return Ok(());
+    }
+    if state.protection == ProtectionStatus::Armed {
+        return Err(Error::new("ConnectionInUse", "kill-switch-release", "Остановите защищённое подключение TUN перед снятием блокировки."));
+    }
+    if state.protection != ProtectionStatus::RecoveryPending || !state.installed {
+        return Err(Error::new("KillSwitchRecoveryUnavailable", "kill-switch-release", "Не удалось подтвердить состояние блокировки. Проверьте раздел «Служба TUN»."));
+    }
+    elevated_parameters(&installer_executable()?, "--release-protection")?;
+    if status()?.protection != ProtectionStatus::Inactive {
+        return Err(Error::new("KillSwitchReadbackFailed", "kill-switch-release", "Windows не подтвердила снятие блокировки Kill Switch."));
+    }
+    Ok(())
+}
+
+/// Runs in the installed elevated helper. The service serializes recovery
+/// with connections, and rejects it while any TUN session is active.
+pub fn release_protection_via_service() -> Result<()> {
+    require_installed_client()?;
+    require_protection_authority(unsafe { GetCurrentProcess() })?;
+    if owner_sid()? != current_sid()? {
+        return Err(Error::new("ServiceOwnerMismatch", "kill-switch-release", "Операция доступна только владельцу службы NetPulse с повышенными правами."));
+    }
+    if !BlockRecovery::pending(&protected_directory()?)? {
+        return Ok(());
+    }
+    ensure_started()?;
+    let state = call(&Request::ReleaseProtection {}, Duration::from_secs(8))?;
+    if state.protection != ProtectionStatus::Inactive {
+        return Err(Error::new("KillSwitchReadbackFailed", "kill-switch-release", "Windows не подтвердила снятие блокировки Kill Switch."));
+    }
+    Ok(())
+}
+
+pub fn approve_protection_start_via_service(controller_pid: u32, session: uuid::Uuid) -> Result<()> {
+    require_installed_client()?;
+    require_protection_authority(unsafe { GetCurrentProcess() })?;
+    call(
+        &Request::ApproveProtectionStart { controller_pid, session },
+        Duration::from_secs(8),
+    )?;
+    Ok(())
+}
+
 fn elevated_parameters(installer: &Path, parameters: &str) -> Result<()> {
     elevated_parameters_timeout(installer,parameters,180000)
 }
 pub fn elevated_client_update(tag:&str)->Result<()> {
+    require_installed_client()?;
     let root=application_directory()?;
     crate::install_paths::validate_root(&root)?;
     // A strictly parsed tag is the only value passed across the UAC boundary.
@@ -445,7 +497,18 @@ fn elevated_parameters_timeout(installer: &Path, parameters: &str, timeout:u32) 
 /// All GUI elevation crosses through the immutable installed helper. A portable
 /// or per-user writable executable must never be promoted merely by its name.
 pub fn installer_executable()->Result<PathBuf>{
+    require_installed_client()?;
     let path=application_directory()?.join("NetPulseService.exe");protected_elevation_source(&path)?;Ok(path)
+}
+fn require_installed_client() -> Result<()> {
+    if crate::layout::running_portable() {
+        return Err(Error::new(
+            "PortableInstallationRequired",
+            "service-install",
+            "Для TUN и установки обновлений через приложение запустите установленную копию NetPulse. Переносная копия использует System Proxy и свой каталог.",
+        ));
+    }
+    Ok(())
 }
 fn protected_elevation_source(path:&Path)->Result<()> {
     crate::layout::local_directory(path.parent().ok_or_else(||Error::new("ProtectedServiceInstallerRequired","service-install","Use the installed NetPulse helper"))?)?;
@@ -471,6 +534,17 @@ fn maintenance_result(code: u32) -> Result<()> {
     if code == 22 { return Err(service_configuration_error(windows_service::Error::Winapi(std::io::Error::from_raw_os_error(2)))); }
     if code == 23 { return Err(Error::new("UserCancelled","service-install","Установка службы отменена в окне подтверждения Windows.")); }
     if code == 24 { return Err(service_error(windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1072)))); }
+    if code == 25 { return Err(Error::new("ConnectionInUse", "kill-switch-release", "Остановите подключение TUN перед снятием блокировки.")); }
+    if code == 26 { return Err(Error::new("KillSwitchRecoveryFailed", "kill-switch-release", "Не удалось снять блокировку Kill Switch. Проверьте состояние службы TUN и повторите диагностику.")); }
+    if code == 27 { return Err(Error::new("ServiceOwnerMismatch", "kill-switch-release", "Для снятия блокировки нужны повышенные права владельца службы NetPulse.")); }
+    if code == 28 { return Err(Error::new("KillSwitchApprovalFailed", "kill-switch-approval", "Не удалось подтвердить защищённый запуск NetPulse.")); }
+    if code == 30 {
+        return Err(Error::new(
+            "KillSwitchRecoveryPending",
+            "service-relocate",
+            "Перед переносом службы остановите TUN и снимите блокировку Kill Switch в настройках NetPulse.",
+        ));
+    }
     if code != 0 {
         return Err(Error::new(
             "ServiceInstallFailed",
@@ -489,6 +563,7 @@ pub fn maintenance_exit_code(error: &Error) -> i32 {
         "ServiceRegistrationDamaged" => 22,
         "UserCancelled" => 23,
         "ServiceRestartRequired" => 24,
+        "KillSwitchRecoveryPending" => 30,
         _ => 1,
     }
 }
@@ -503,6 +578,10 @@ pub enum Request {
         session: String,
     },
     Start {
+        #[serde(default, skip_serializing_if = "is_false")]
+        protected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
         runtime_hashes:[String;3],
         profile: Box<Profile>,
         preferences: Box<Preferences>,
@@ -515,8 +594,151 @@ pub enum Request {
     Stop {
         session: String,
     },
+    ApproveProtectionStart {
+        controller_pid: u32,
+        session: uuid::Uuid,
+    },
+    ReleaseProtection {},
     SetMtu {session:String,mtu:u16},
 }
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn require_protection_authority(process: HANDLE) -> Result<()> {
+    // The pipe already authenticated the installation owner. WFP policy also
+    // affects other processes, so these explicit operations require an admin.
+    let denied = || Error::new(
+        "KillSwitchAdministratorRequired", "kill-switch-authority",
+        "Операция Kill Switch требует повышенных прав владельца службы",
+    );
+    if process.is_null() {
+        return Err(denied());
+    }
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
+        return Err(denied());
+    }
+    let token = Handle(token);
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.0, TokenElevation, std::ptr::from_mut(&mut elevation).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut length,
+        )
+    } == 0 || elevation.TokenIsElevated == 0 {
+        return Err(denied());
+    }
+    let mut impersonation = std::ptr::null_mut();
+    if unsafe { DuplicateToken(token.0, SecurityIdentification, &mut impersonation) } == 0 {
+        return Err(denied());
+    }
+    let impersonation = Handle(impersonation);
+    let mut sid = [0u64; SECURITY_MAX_SID_SIZE.div_ceil(8) as usize];
+    let mut sid_length = std::mem::size_of_val(&sid) as u32;
+    let mut member = 0;
+    if unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut sid_length) } == 0
+        || unsafe { CheckTokenMembership(impersonation.0, sid.as_mut_ptr().cast(), &mut member) } == 0
+        || member == 0
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+const PROTECTION_APPROVAL_TTL: Duration = Duration::from_secs(30);
+
+struct ProtectionApproval {
+    pid: u32,
+    process: Handle,
+    session: uuid::Uuid,
+    expires: std::time::Instant,
+}
+
+impl ProtectionApproval {
+    fn is_live(&self, now: std::time::Instant) -> bool {
+        now < self.expires
+            && unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT
+    }
+
+    fn matches(&self, pid: u32, session: &str, now: std::time::Instant) -> bool {
+        self.is_live(now)
+            && self.pid == pid
+            && uuid::Uuid::parse_str(session).is_ok_and(|session| session == self.session)
+    }
+}
+
+fn approved_controller(pid: u32) -> Result<Handle> {
+    let denied = || Error::new(
+        "KillSwitchControllerNotVerified",
+        "kill-switch-approval",
+        "Подтверждение можно выдать только установленному контроллеру NetPulse владельца службы.",
+    );
+    if pid == 0 {
+        return Err(denied());
+    }
+    let process = Handle(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid)
+    });
+    if process.0.is_null() || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+        return Err(denied());
+    }
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(denied());
+    }
+    let token = Handle(token);
+    if token_sid(token.0)? != owner_sid()? {
+        return Err(denied());
+    }
+
+    let root = crate::install_paths::registered_root().ok_or_else(denied)?;
+    crate::install_paths::validate_root(&root)?;
+    let expected = root.join("netpulsed.exe");
+    if !crate::layout::local_executable(&expected) {
+        return Err(denied());
+    }
+    let mut path = vec![0u16; 32_768];
+    let mut length = path.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, path.as_mut_ptr(), &mut length) } == 0 {
+        return Err(denied());
+    }
+    use std::os::windows::ffi::OsStringExt;
+    let actual = PathBuf::from(std::ffi::OsString::from_wide(&path[..length as usize]));
+    let expected = expected.canonicalize().map_err(|_| denied())?;
+    let actual = actual.canonicalize().map_err(|_| denied())?;
+    if !actual.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy()) {
+        return Err(denied());
+    }
+    Ok(process)
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionStatus {
+    #[default]
+    Unknown,
+    Inactive,
+    Armed,
+    RecoveryPending,
+    JournalPresent,
+}
+
+impl ProtectionStatus {
+    fn from_journal(directory: Option<&Path>, present: Self) -> Self {
+        match directory.map(BlockRecovery::pending) {
+            Some(Ok(true)) => present,
+            Some(Ok(false)) => Self::Inactive,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ServiceStatus {
     pub installed: bool,
@@ -524,6 +746,8 @@ pub struct ServiceStatus {
     pub engine_pid: Option<u32>,
     pub owned_by_caller: bool,
     pub tun_ready: bool,
+    #[serde(default, skip_serializing_if = "ProtectionStatus::is_unknown")]
+    pub protection: ProtectionStatus,
     pub version: String,
     pub error: Option<Error>,
     #[serde(default)]
@@ -566,13 +790,30 @@ pub fn service_configuration_error(error: windows_service::Error) -> Error {
 pub fn status() -> Result<ServiceStatus> {
     let state = installation_status()?;
     if state.running && state.error.is_none() {
-        call_once(&Request::Status {}, Duration::from_millis(750))
+        let mut live = call_once(&Request::Status {}, Duration::from_millis(750))?;
+        if live.protection.is_unknown() {
+            live.protection = state.protection;
+        }
+        Ok(live)
     } else {
         Ok(state)
     }
 }
 /// Read SCM without depending on a possibly older or unavailable IPC server.
 pub fn installation_status() -> Result<ServiceStatus> {
+    if crate::layout::running_portable() {
+        return Ok(ServiceStatus {
+            installed: false,
+            running: false,
+            engine_pid: None,
+            owned_by_caller: false,
+            tun_ready: false,
+            protection: ProtectionStatus::Unknown,
+            version: env!("CARGO_PKG_VERSION").into(),
+            error: None,
+            diagnostic: String::new(),
+        });
+    }
     use windows_service::{
         service::ServiceAccess,
         service_manager::{ServiceManager, ServiceManagerAccess},
@@ -588,6 +829,7 @@ pub fn installation_status() -> Result<ServiceStatus> {
                 engine_pid: None,
                 owned_by_caller: false,
                 tun_ready: false,
+                protection: ProtectionStatus::Inactive,
                 version: env!("CARGO_PKG_VERSION").into(),
                 error: None,
                 diagnostic: String::new(),
@@ -596,27 +838,25 @@ pub fn installation_status() -> Result<ServiceStatus> {
         Err(e) => return Err(service_error(e)),
     };
     let s = service.query_status().map_err(service_error)?;
-    let configuration_error=service.query_config().err().map(service_configuration_error);
-    if s.current_state != windows_service::service::ServiceState::Running {
-        return Ok(ServiceStatus {
-            installed: true,
-            running: false,
-            engine_pid: None,
-            owned_by_caller: false,
-            tun_ready: false,
-            version: env!("CARGO_PKG_VERSION").into(),
-            error: configuration_error,
-            diagnostic: String::new(),
-        });
-    }
+    use windows_service::service::ServiceState;
+    let running = s.current_state == ServiceState::Running;
+    let configuration = service.query_config().map_err(service_configuration_error);
+    let directory = configuration.as_ref().ok()
+        .and_then(|config| service_directory_for_executable(&config.executable_path).ok());
+    let present = if s.current_state == ServiceState::Stopped {
+        ProtectionStatus::RecoveryPending
+    } else {
+        ProtectionStatus::JournalPresent
+    };
     Ok(ServiceStatus {
         installed: true,
-        running: true,
+        running,
         engine_pid: None,
         owned_by_caller: false,
         tun_ready: false,
-        version: String::new(),
-        error: configuration_error,
+        protection: ProtectionStatus::from_journal(directory.as_deref(), present),
+        version: if running { String::new() } else { env!("CARGO_PKG_VERSION").into() },
+        error: configuration.err(),
         diagnostic: String::new(),
     })
 }
@@ -656,6 +896,7 @@ fn expected_service_pid() -> Result<u32> {
         })
 }
 pub fn ensure_started() -> Result<()> {
+    require_installed_client()?;
     use windows_service::{
         service::{ServiceAccess, ServiceState},
         service_manager::{ServiceManager, ServiceManagerAccess},
@@ -821,8 +1062,13 @@ pub struct ServiceEngine {
     session: String,
     pid: u32,
     active: bool,
+    protected: bool,
 }
 impl ServiceEngine {
+    pub(crate) fn is_protected(&self) -> bool {
+        self.protected
+    }
+
     pub fn set_mtu(&mut self,mtu:u16)->Result<()> {
         if !self.active{return Err(Error::new("TunRequired","mtu-update","Подключение TUN остановлено"));}
         let status=call_once(&Request::SetMtu{session:self.session.clone(),mtu},Duration::from_secs(5))?;
@@ -836,19 +1082,99 @@ impl ServiceEngine {
         probe_ports: [u16; 2],
         api_secret: &str,
         proxy_secret: &str,
+        protected: bool,
+    ) -> Result<Self> {
+        Self::start_session(engine_path, profile, prefs, api_port, probe_ports, api_secret, proxy_secret, protected, None)
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        engine_path: &Path,
+        profile: &Profile,
+        prefs: &Preferences,
+        api_port: u16,
+        plan: &RuntimePlan,
+        api_secret: &str,
+        proxy_secret: &str,
+    ) -> Result<()> {
+        if !self.active || !self.protected {
+            return Err(Error::new("LeaseMismatch", "kill-switch-replace", "Защищённый сеанс завершился"));
+        }
+        let next = Self::start_session(
+            engine_path, profile, prefs, api_port, [plan.probe_port, plan.direct_probe_port],
+            api_secret, proxy_secret, true, Some(&self.session),
+        )?;
+        self.active = false;
+        *self = next;
+        Ok(())
+    }
+
+    pub(crate) fn protected_session_ready(&mut self) -> Result<bool> {
+        let state = call_once(
+            &Request::Diagnostic { session: self.session.clone() },
+            Duration::from_secs(3),
+        )?;
+        if let Some(pid) = state.engine_pid
+            && state.owned_by_caller && state.tun_ready && state.protection == ProtectionStatus::Armed
+        {
+            self.pid = pid;
+            if let Ok(mut monitor) = self.monitor.lock() {
+                monitor.latest = Ok(state);
+                monitor.at = std::time::Instant::now();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn start_session(
+        engine_path: &Path,
+        profile: &Profile,
+        prefs: &Preferences,
+        api_port: u16,
+        probe_ports: [u16; 2],
+        api_secret: &str,
+        proxy_secret: &str,
+        protected: bool,
+        replaces: Option<&str>,
     ) -> Result<Self> {
         ensure_started()?;
-        if status()?.version != env!("CARGO_PKG_VERSION") {
+        let current = status()?;
+        if current.version != env!("CARGO_PKG_VERSION") {
             return Err(Error::new(
                 "ServiceUpgradeRequired",
                 "tun-prepare",
                 "В настройках обновите службу до версии клиента (UAC). Старая служба не поддерживает новые настройки.",
             ));
         }
+        if protected {
+            match (current.protection, replaces) {
+                (ProtectionStatus::Inactive, None) => (),
+                (ProtectionStatus::Armed, Some(_)) if current.owned_by_caller && current.tun_ready => (),
+                (ProtectionStatus::RecoveryPending, _) => return Err(Error::new(
+                    "KillSwitchRecoveryPending", "kill-switch-start",
+                    "Сохранилась блокировка Kill Switch. Снимите её в настройках службы TUN перед новым запуском.",
+                )),
+                _ => return Err(Error::new(
+                    "KillSwitchApprovalFailed", "kill-switch-start",
+                    "Не удалось подтвердить, что служба TUN готова к защищённому запуску.",
+                )),
+            }
+        }
         let session = uuid::Uuid::new_v4().to_string();
+        let directory = engine_path.parent().ok_or_else(|| Error::new("EngineMissing", "tun-start", "Не найдена папка ядер"))?;
+        let runtime_hashes = bundle_hashes(directory)?;
+        if protected && replaces.is_none() {
+            elevated_parameters(
+                &installer_executable()?,
+                &format!("--approve-protection-start {} {session}", std::process::id()),
+            )?;
+        }
         let status = call_once(
             &Request::Start {
-                runtime_hashes:bundle_hashes(engine_path.parent().ok_or_else(||Error::new("EngineMissing","tun-start","Не найдена папка ядер"))?)?,
+                protected,
+                replaces: replaces.map(str::to_owned),
+                runtime_hashes,
                 profile: Box::new(profile.clone()),
                 preferences: Box::new(prefs.clone()),
                 session: session.clone(),
@@ -857,7 +1183,7 @@ impl ServiceEngine {
                 api_secret: api_secret.into(),
                 proxy_secret: proxy_secret.into(),
             },
-            Duration::from_secs(30),
+            Duration::from_secs(if replaces.is_some() { 60 } else { 30 }),
         );
         let status = match status {
             Ok(status) => status,
@@ -872,7 +1198,9 @@ impl ServiceEngine {
                 return Err(error);
             }
         };
-        if !status.tun_ready || status.engine_pid.is_none() {
+        if !status.owned_by_caller || !status.tun_ready || status.engine_pid.is_none()
+            || (protected && status.protection != ProtectionStatus::Armed)
+        {
             let _ = call_once(
                 &Request::Stop {
                     session: session.clone(),
@@ -902,7 +1230,11 @@ impl ServiceEngine {
                     Duration::from_millis(1500),
                 );
                 if result.as_ref().is_err_and(|e| e.code == "LeaseMismatch") {
-                    result = call_once(&Request::Status {}, Duration::from_millis(1500));
+                    result = call_once(&Request::Status {}, Duration::from_millis(1500)).map(|mut state| {
+                        // Status does not prove that the exact monitored lease is live.
+                        state.owned_by_caller = false;
+                        state
+                    });
                 }
                 if let Ok(mut state) = shared.lock() {
                     state.latest = result;
@@ -922,6 +1254,7 @@ impl ServiceEngine {
             session,
             pid: status.engine_pid.unwrap(),
             active: true,
+            protected,
         })
     }
     pub fn diagnostic(&self) -> String {
@@ -1205,24 +1538,23 @@ struct TunHealth {
     missing_since: Option<std::time::Instant>,
 }
 impl TunHealth {
-    fn refresh(&mut self, now: std::time::Instant, inspect: impl FnOnce() -> Result<bool>) {
-        if self
-            .checked
-            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
-        {
-            return;
-        }
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.checked
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+    }
+
+    fn record(&mut self, now: std::time::Instant, routes_ready: Option<bool>) {
         self.checked = Some(now);
-        match inspect() {
-            Ok(true) => {
+        match routes_ready {
+            Some(true) => {
                 self.ready = true;
                 self.missing_since = None;
             }
-            Ok(false) => {
+            Some(false) => {
                 self.ready = false;
                 self.missing_since.get_or_insert(now);
             }
-            Err(_) => {
+            None => {
                 // An IP Helper read failure does not prove the owned routes vanished.
                 self.ready = false;
                 self.missing_since = None;
@@ -1245,8 +1577,67 @@ pub struct Controller {
     owned: Option<routes::NetworkView>,
     error: Option<Error>,
     tun_health: TunHealth,
+    protection: Option<ProtectionSession>,
+    protection_approval: Option<ProtectionApproval>,
 }
+
+struct ProtectionSession {
+    tunnel: Option<ConnectionPermit>,
+    lan: LanPermissions,
+    transport: Option<ConnectionPermit>,
+    peers: Vec<TransportPeer>,
+    policy: FullTunProtection,
+}
+
+impl ProtectionSession {
+    fn reset_permissions(&mut self, transport: ConnectionPermit, peers: Vec<TransportPeer>) -> Vec<TransportPeer> {
+        self.tunnel = None;
+        self.lan = LanPermissions::default();
+        self.transport = Some(transport);
+        std::mem::replace(&mut self.peers, peers)
+    }
+
+    fn sync_network(
+        &mut self,
+        network: Option<&routes::NetworkView>,
+        ready_tun: Option<&routes::NetworkView>,
+        families: routes::RouteFamilies,
+    ) -> Result<()> {
+        if ready_tun.is_none() {
+            self.tunnel = None;
+        }
+        self.policy.refresh_lan(&mut self.lan, network)?;
+        if let Some(ready_tun) = ready_tun
+            && self.tunnel.is_none()
+        {
+            self.tunnel = Some(self.policy.permit_tunnel(ready_tun, families)?);
+        }
+        Ok(())
+    }
+}
+
+struct PreviousProtectedRuntime {
+    plan: RuntimePlan,
+    process: Handle,
+    session: String,
+    peers: Vec<TransportPeer>,
+}
+
 impl Controller {
+    fn take_protection_approval(
+        &mut self,
+        pid: u32,
+        session: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.protection_approval.as_ref().is_some_and(|approval| approval.matches(pid, session, now)) {
+            self.protection_approval = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn with_shutdown_signal(stopping:std::sync::Arc<std::sync::atomic::AtomicBool>)->Self {
         let mut controller=Self::default();controller.stopping=stopping;controller
     }
@@ -1256,17 +1647,29 @@ impl Controller {
         }
         Ok(())
     }
-    fn inspect_tun(owned: &routes::NetworkView, families: routes::RouteFamilies) -> Result<bool> {
-        let mut current = routes::capture_owned()?;
-        current.interfaces.retain(|i| {
-            owned
-                .interfaces
-                .iter()
-                .any(|o| o.luid == i.luid && o.guid == i.guid)
-        });
-        Ok(routes::default_routes_present(&current, families))
+    fn poll_network(&mut self, now: std::time::Instant) -> Result<()> {
+        let Some(owned) = self.owned.as_ref().filter(|_| self.engine.is_some()) else {
+            self.tun_health = TunHealth::default();
+            return Ok(());
+        };
+        if !self.tun_health.due(now) {
+            return Ok(());
+        }
+        let families = self.plan.as_ref().map(RuntimePlan::tun_route_families).unwrap_or_default();
+        let network = routes::inspect().ok();
+        let ready = network.as_ref().map(|view| routes::owned_default_routes_present(owned, view, families));
+        self.tun_health.record(now, ready);
+        if let Some(protection) = &mut self.protection {
+            let ready_tun = (ready == Some(true)).then_some(owned);
+            protection.sync_network(network.as_ref(), ready_tun, families)?;
+        }
+        Ok(())
     }
     pub fn poll(&mut self) {
+        let now = std::time::Instant::now();
+        if self.protection_approval.as_ref().is_some_and(|approval| !approval.is_live(now)) {
+            self.protection_approval = None;
+        }
         let owner_dead = self
             .owner
             .as_ref()
@@ -1275,26 +1678,25 @@ impl Controller {
             .engine
             .as_mut()
             .is_some_and(|e| !e.alive().unwrap_or(false));
-        let now = std::time::Instant::now();
-        if self.engine.is_some()
-            && let Some(owned) = &self.owned
-        {
-            let families = self.plan.as_ref().map(RuntimePlan::tun_route_families).unwrap_or_default();
-            self.tun_health.refresh(now, || Self::inspect_tun(owned, families));
-        } else {
-            self.tun_health = TunHealth::default();
+        if owner_dead || engine_dead || (self.engine.is_none() && self.owned.is_some()) {
+            if let Err(e) = self.stop() { self.error = Some(e); }
+            return;
         }
-        let tun_lost = self.tun_health.lost(now);
-        if (owner_dead
-            || engine_dead
-            || tun_lost
-            || (self.engine.is_none() && self.owned.is_some()))
-            && let Err(e) = self.stop()
-        {
-            self.error = Some(e);
+        if let Err(error) = self.poll_network(now) {
+            let _ = self.stop();
+            self.error = Some(error);
+            return;
+        }
+        if self.tun_health.lost(now) {
+            if let Err(error) = self.stop() {
+                self.error = Some(error);
+            }
         }
     }
     fn stop(&mut self) -> Result<()> {
+        // Only revoke temporary permissions here. A timeout, controller death
+        // or SCM shutdown must leave the journaled block in place.
+        self.protection = None;
         let mut failure = None;
         if let Some(e) = self.engine.as_mut() {
             e.stop()?;
@@ -1304,7 +1706,7 @@ impl Controller {
         // remove only unchanged rows from this session if any survive.
         if let Some(owned) = self.owned.as_ref() {
             for _ in 0..40 {
-                if routes::capture_owned()?.interfaces.is_empty() {
+                if !routes::remaining_owned_interface_routes(owned, &routes::capture_owned()?) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -1312,10 +1714,7 @@ impl Controller {
             if let Err(e) = routes::cleanup_owned(owned) {
                 failure = Some(e);
             }
-            let left = routes::inspect()?
-                .routes
-                .into_iter()
-                .any(|r| owned.interfaces.iter().any(|i| i.luid == r.luid));
+            let left = routes::remaining_owned_interface_routes(owned, &routes::inspect()?);
             if left {
                 failure = Some(Error::new(
                     "TunCleanupIncomplete",
@@ -1337,7 +1736,7 @@ impl Controller {
         self.plan = None;
         Ok(())
     }
-    fn snapshot(&self, pid: u32) -> ServiceStatus {
+    fn snapshot(&self, pid: u32, engine_path: &Path) -> ServiceStatus {
         ServiceStatus {
             installed: true,
             running: true,
@@ -1348,11 +1747,83 @@ impl Controller {
             },
             owned_by_caller: pid == self.owner_pid && self.engine.is_some(),
             tun_ready: self.engine.is_some() && self.tun_health.ready,
+            protection: if self.protection.is_some() {
+                ProtectionStatus::Armed
+            } else {
+                ProtectionStatus::from_journal(engine_path.parent(), ProtectionStatus::RecoveryPending)
+            },
             version: env!("CARGO_PKG_VERSION").into(),
             error: self.error.clone(),
             diagnostic: String::new(),
         }
     }
+    fn start_runtime(&mut self, plan: RuntimePlan, process: Handle, pid: u32, session: String, engine_path: &Path) -> Result<()> {
+        routes::ensure_no_tun_conflict()?;
+        self.ensure_running()?;
+        if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+            return Err(Error::new("LeaseMismatch", "tun-start", "Контроллер подключения завершился"));
+        }
+        let families = plan.tun_route_families();
+        self.engine = Some(plan.start(engine_path)?);
+        self.plan = Some(plan);
+        self.owner = Some(process);
+        self.owner_pid = pid;
+        self.session = session;
+        self.error = None;
+        for _ in 0..100 {
+            self.ensure_running()?;
+            let owned = routes::capture_owned()?;
+            if routes::default_routes_present(&owned, families) {
+                // Keep the live snapshot before attempting to persist it.
+                // A write failure must still unwind the session's routes.
+                let owned = self.owned.insert(owned);
+                save_owned(owned)?;
+                if let Some(protection) = &mut self.protection {
+                    let network = routes::inspect()?;
+                    if !routes::owned_default_routes_present(owned, &network, families) {
+                        return Err(Error::new(
+                            "TunInterfaceMissing", "tun-ready",
+                            "Windows changed the NetPulse interface or routes during protected startup",
+                        ));
+                    }
+                    protection.sync_network(Some(&network), Some(owned), families)?;
+                }
+                self.tun_health = TunHealth {
+                    checked: Some(std::time::Instant::now()),
+                    ready: true,
+                    missing_since: None,
+                };
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(Error::new(
+            "TunInterfaceMissing", "tun-ready",
+            "Engine started but Windows did not report the NetPulse virtual interface and routes",
+        ))
+    }
+
+    fn restore_protected_runtime(
+        &mut self,
+        previous: PreviousProtectedRuntime,
+        pid: u32,
+        engine_path: &Path,
+    ) -> Result<()> {
+        let mut protection = self.protection.take().ok_or_else(|| {
+            Error::new("KillSwitchRecoveryPending", "kill-switch-rollback", "Защищённый сеанс завершился")
+        })?;
+        // Drop candidate interface permissions before cleanup. Keep the same
+        // journaled block and verify it before allowing the former peer again.
+        protection.tunnel = None;
+        protection.lan = LanPermissions::default();
+        protection.transport = None;
+        self.stop()?;
+        let transport = protection.policy.permit_verified_transport(&previous.peers)?;
+        protection.reset_permissions(transport, previous.peers);
+        self.protection = Some(protection);
+        self.start_runtime(previous.plan, previous.process, pid, previous.session, engine_path)
+    }
+
     pub fn handle(
         &mut self,
         request: Request,
@@ -1364,6 +1835,22 @@ impl Controller {
         self.poll();
         match request {
             Request::Status {} => (),
+            Request::ApproveProtectionStart { controller_pid, session } => {
+                require_protection_authority(process.0)?;
+                if session.is_nil() {
+                    return Err(Error::new("InvalidServiceRequest", "kill-switch-approval", "Не указан сеанс защищённого подключения."));
+                }
+                if self.engine.is_some() || self.owned.is_some() {
+                    return Err(Error::new("ConnectionInUse", "kill-switch-approval", "Перед защищённым запуском завершите текущее подключение TUN."));
+                }
+                let controller = approved_controller(controller_pid)?;
+                self.protection_approval = Some(ProtectionApproval {
+                    pid: controller_pid,
+                    process: controller,
+                    session,
+                    expires: std::time::Instant::now() + PROTECTION_APPROVAL_TTL,
+                });
+            }
             Request::SetMtu{session,mtu}=>{
                 if self.owner_pid!=pid||self.session!=session||self.engine.is_none(){return Err(Error::new("LeaseMismatch","mtu-update","MTU принадлежит другому подключению"));}
                 let plan=self.plan.as_ref().ok_or_else(||Error::new("TunRequired","mtu-update","TUN не готов"))?;
@@ -1380,7 +1867,7 @@ impl Controller {
                         "Diagnostic belongs to another session",
                     ));
                 }
-                let mut status = self.snapshot(pid);
+                let mut status = self.snapshot(pid, engine_path);
                 status.diagnostic = self
                     .engine
                     .as_ref()
@@ -1399,13 +1886,24 @@ impl Controller {
                         "This connection belongs to a different owner/session",
                     ));
                 }
+                self.take_protection_approval(pid, &session, std::time::Instant::now());
                 if let Err(e) = self.stop() {
                     self.error = Some(e.clone());
                     return Err(e);
                 }
                 self.error = None;
             }
+            Request::ReleaseProtection {} => {
+                require_protection_authority(process.0)?;
+                if self.engine.is_some() || self.owned.is_some() {
+                    return Err(Error::new("ConnectionInUse", "kill-switch-release", "Сначала остановите подключение TUN"));
+                }
+                BlockRecovery::remove_from(&protected_directory()?)?;
+                self.error = None;
+            }
             Request::Start {
+                protected,
+                replaces,
                 runtime_hashes,
                 profile,
                 preferences,
@@ -1415,21 +1913,45 @@ impl Controller {
                 api_secret,
                 proxy_secret,
             } => {
-                if self.engine.is_some() || self.owned.is_some() {
-                    if self.engine.is_some() && self.owner_pid == pid && self.session == session {
-                        return Ok(self.snapshot(pid));
+                let existing_session = self.engine.is_some() && self.owner_pid == pid && self.session == session;
+                if existing_session {
+                    if self.protection.is_some() != protected || (replaces.is_some() && !protected) {
+                        return Err(Error::new("LeaseMismatch", "tun-start", "Режим защиты подключения изменился"));
                     }
-                    if self.owner_pid == pid {
-                        // Explicit replacement from the same authenticated process
-                        // also recovers a start whose response was lost.
-                        self.stop()?;
-                    } else {
+                    return Ok(self.snapshot(pid, engine_path));
+                }
+                if let Some(previous) = replaces.as_deref() {
+                    if !protected || self.owner_pid != pid || self.session != previous
+                        || self.engine.is_none() || self.protection.is_none() || !self.tun_health.ready
+                    {
                         return Err(Error::new(
-                            "TunInUse",
-                            "tun-start",
-                            "Another process owns the current TUN session",
+                            "LeaseMismatch", "kill-switch-replace",
+                            "Смена сервера требует текущего защищённого сеанса этого контроллера",
                         ));
                     }
+                } else if protected
+                    && !self.take_protection_approval(pid, &session, std::time::Instant::now())
+                {
+                    require_protection_authority(process.0)?;
+                }
+                let engine_directory = engine_path.parent().ok_or_else(|| Error::new("EngineMissing", "tun-start", "Не найдена папка ядер службы"))?;
+                let replace = self.engine.is_some() || self.owned.is_some();
+                if replace && self.owner_pid != pid {
+                    return Err(Error::new(
+                        "TunInUse",
+                        "tun-start",
+                        "Another process owns the current TUN session",
+                    ));
+                }
+                let replacing_protection =
+                    protected && self.engine.is_some() && self.protection.is_some();
+                if !replacing_protection
+                    && (self.protection.is_some() || BlockRecovery::pending(engine_directory)?)
+                {
+                    return Err(Error::new("KillSwitchRecoveryPending", "kill-switch-start", "Kill Switch всё ещё блокирует трафик. Завершите текущий сеанс и явно снимите защиту перед новым запуском"));
+                }
+                if protected && replace && !replacing_protection {
+                    return Err(Error::new("ConnectionInUse", "kill-switch-start", "Перед включением защиты остановите текущее подключение"));
                 }
                 if !preferences.effective_tun()
                     || [api_port, probe_ports[0], probe_ports[1]]
@@ -1451,9 +1973,8 @@ impl Controller {
                 }
                 profile.validate()?;
                 preferences.validate()?;
-                verify_bundle_identity(engine_path.parent().ok_or_else(||Error::new("EngineMissing","tun-start","Не найдена папка ядер службы"))?,&runtime_hashes)?;
-                routes::ensure_no_tun_conflict()?;
-                let plan = RuntimePlan::new(
+                verify_bundle_identity(engine_directory,&runtime_hashes)?;
+                let mut plan = RuntimePlan::new(
                     engine_path,
                     &profile,
                     &preferences,
@@ -1462,44 +1983,69 @@ impl Controller {
                     &proxy_secret,
                     probe_ports,
                 )?;
+                let peers = protected
+                    .then(|| plan.protect_dns(&profile, &preferences))
+                    .transpose()?;
                 plan.validate(engine_path)?;
                 self.ensure_running()?;
-                let families = plan.tun_route_families();
-                self.engine = Some(plan.start(engine_path)?);
-                self.plan = Some(plan);
-                self.owner = Some(process);
-                self.owner_pid = pid;
-                self.session = session;
-                self.error = None;
-                let result = (|| {
-                    for _ in 0..100 {
-                        self.ensure_running()?;
-                        let owned = routes::capture_owned()?;
-                        if routes::default_routes_present(&owned, families) {
-                            save_owned(&owned)?;
-                            self.owned = Some(owned);
-                            self.tun_health = TunHealth {
-                                checked: Some(std::time::Instant::now()),
-                                ready: true,
-                                missing_since: None,
-                            };
-                            return Ok(());
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
+                // Verify the journal and grant only the new engine endpoint
+                // before changing the current connection. Keep the same
+                // persistent policy throughout the transfer.
+                let (retained, previous) = if let Some(active) = &mut self.protection {
+                    let peers = peers.ok_or_else(|| Error::new(
+                        "LeaseMismatch", "kill-switch-replace", "Для смены сервера требуется защищённый режим",
+                    ))?;
+                    if self.plan.is_none() || self.owner.is_none() {
+                        return Err(Error::new("LeaseMismatch", "kill-switch-replace", "Сведения о предыдущем сеансе недоступны"));
                     }
-                    Err(Error::new(
-                        "TunInterfaceMissing",
-                        "tun-ready",
-                        "Engine started but Windows did not report the NetPulse virtual interface and routes",
-                    ))
-                })();
-                if let Err(e) = result {
+                    let transport = active.policy.permit_replacement(&preferences, &peers)?;
+                    let previous = PreviousProtectedRuntime {
+                        plan: self.plan.take().unwrap(),
+                        process: self.owner.take().unwrap(),
+                        session: self.session.clone(),
+                        peers: active.reset_permissions(transport, peers),
+                    };
+                    (self.protection.take(), Some(previous))
+                } else {
+                    let protection = if let Some(peers) = peers {
+                        routes::ensure_no_tun_conflict()?;
+                        let policy = FullTunProtection::new(&preferences, engine_directory)?;
+                        policy.arm()?;
+                        let transport = policy.permit_transport(&peers)?;
+                        Some(ProtectionSession {
+                            tunnel: None,
+                            lan: LanPermissions::default(),
+                            transport: Some(transport),
+                            peers,
+                            policy,
+                        })
+                    } else {
+                        None
+                    };
+                    (protection, None)
+                };
+                // All fallible preflight checks above leave the old session alive.
+                if replace {
+                    self.stop()?;
+                }
+                self.protection = retained;
+                if let Err(error) = self.start_runtime(plan, process, pid, session, engine_path) {
+                    if let Some(previous) = previous {
+                        match self.restore_protected_runtime(previous, pid, engine_path) {
+                            Ok(()) => return Err(error),
+                            Err(rollback) => {
+                                let _ = self.stop();
+                                self.error = Some(rollback);
+                                return Err(error);
+                            }
+                        }
+                    }
                     let _ = self.stop();
-                    return Err(e);
+                    return Err(error);
                 }
             }
         }
-        Ok(self.snapshot(pid))
+        Ok(self.snapshot(pid, engine_path))
     }
     pub fn shutdown(&mut self) -> Result<()> {
         self.stopping.store(true,std::sync::atomic::Ordering::Release);
@@ -1514,6 +2060,142 @@ impl Drop for Controller {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protection_approval_is_short_lived_and_consumed_only_by_its_controller() {
+        let pid = std::process::id();
+        let now = std::time::Instant::now();
+        let session = uuid::Uuid::new_v4();
+        let grant = |expires| ProtectionApproval {
+            pid,
+            process: Handle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }),
+            session,
+            expires,
+        };
+        let mut controller = Controller::default();
+        controller.protection_approval = Some(grant(now + PROTECTION_APPROVAL_TTL));
+        let session = session.to_string();
+        assert!(!controller.take_protection_approval(0, &session, now));
+        assert!(!controller.take_protection_approval(pid, &uuid::Uuid::new_v4().to_string(), now));
+        assert!(controller.take_protection_approval(pid, &session, now));
+        assert!(!controller.take_protection_approval(pid, &session, now));
+
+        controller.protection_approval = Some(grant(now));
+        assert!(!controller.take_protection_approval(pid, &session, now));
+        controller.poll();
+        assert!(controller.protection_approval.is_none());
+    }
+
+    #[test]
+    fn older_service_replies_leave_protection_unknown() {
+        let value = serde_json::json!({
+            "installed": true, "running": true, "engine_pid": null,
+            "owned_by_caller": false, "tun_ready": false, "version": "1.0.10", "error": null
+        });
+        let status: ServiceStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(status.protection, ProtectionStatus::Unknown);
+        assert!(serde_json::to_value(status).unwrap().get("protection").is_none());
+    }
+
+    #[test]
+    fn normal_start_preserves_the_old_wire_format() {
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080#Fixture").unwrap();
+        let request = Request::Start {
+            protected: false, replaces: None, runtime_hashes: [String::new(), String::new(), String::new()],
+            profile: Box::new(profile), preferences: Box::new(Preferences::default()),
+            session: String::new(), api_port: 23000, probe_ports: [23001, 23002],
+            api_secret: String::new(), proxy_secret: String::new(),
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert!(value.get("protected").is_none());
+        assert!(value.get("replaces").is_none());
+        assert!(matches!(serde_json::from_value::<Request>(value).unwrap(), Request::Start { protected:false, .. }));
+    }
+
+    #[test]
+    fn unauthorised_protection_requests_stop_before_touching_routes_or_wfp() {
+        let mut controller = Controller::default();
+        let path = Path::new("must-not-open");
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080#Fixture").unwrap();
+        for request in [
+            Request::ReleaseProtection {},
+            Request::ApproveProtectionStart { controller_pid: 123, session: uuid::Uuid::new_v4() },
+            Request::Start {
+            protected:true, replaces:None, runtime_hashes:[String::new(),String::new(),String::new()],
+            profile:Box::new(profile), preferences:Box::new(Preferences::default()),
+            session:String::new(), api_port:23000, probe_ports:[23001,23002],
+            api_secret:String::new(), proxy_secret:String::new(),
+        }] {
+            let error = controller.handle(request, 0, Handle(std::ptr::null_mut()), path).unwrap_err();
+            assert_eq!(error.code, "KillSwitchAdministratorRequired");
+        }
+        assert!(controller.protection.is_none());
+    }
+
+    #[test]
+    fn replacement_cannot_create_a_new_session_or_request_unprotected_tun() {
+        let mut controller = Controller::default();
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080#Fixture").unwrap();
+        for protected in [true, false] {
+            let request = Request::Start {
+                protected,
+                replaces: Some(uuid::Uuid::new_v4().to_string()),
+                runtime_hashes: Default::default(),
+                profile: Box::new(profile.clone()),
+                preferences: Box::new(Preferences::default()),
+                session: uuid::Uuid::new_v4().to_string(),
+                api_port: 23000,
+                probe_ports: [23001, 23002],
+                api_secret: String::new(),
+                proxy_secret: String::new(),
+            };
+            let result = controller.handle(request, 0, Handle(std::ptr::null_mut()), Path::new("must-not-open"));
+            assert_eq!(result.unwrap_err().code, "LeaseMismatch");
+        }
+    }
+
+    #[test]
+    fn stopping_keeps_the_protection_journal_and_normal_start_cannot_ignore_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let block = crate::wfp::ConnectionBlock::new(vec![crate::wfp::TcpEndpoint {
+            application: std::env::current_exe().unwrap(), remote: "127.0.0.1:49152".parse().unwrap(),
+        }]).unwrap();
+        block.recovery().persist(directory.path()).unwrap();
+        let engine_path = directory.path().join("sing-box.exe");
+        let mut controller = Controller::default();
+        let stopped = controller.handle(Request::Stop { session:String::new() }, 0, Handle(std::ptr::null_mut()), &engine_path).unwrap();
+        assert_eq!(stopped.protection, ProtectionStatus::RecoveryPending);
+        assert_eq!(
+            ProtectionStatus::from_journal(Some(directory.path()), ProtectionStatus::JournalPresent),
+            ProtectionStatus::JournalPresent
+        );
+        assert!(BlockRecovery::pending(directory.path()).unwrap());
+
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080#Fixture").unwrap();
+        let request = Request::Start {
+            protected:false, replaces:None, runtime_hashes:[String::new(),String::new(),String::new()],
+            profile:Box::new(profile), preferences:Box::new(Preferences::default()),
+            session:String::new(), api_port:23000, probe_ports:[23001,23002],
+            api_secret:String::new(), proxy_secret:String::new(),
+        };
+        let error = controller.handle(request, 0, Handle(std::ptr::null_mut()), &engine_path).unwrap_err();
+        assert_eq!(error.code, "KillSwitchRecoveryPending");
+        assert!(BlockRecovery::pending(directory.path()).unwrap());
+        assert!(controller.engine.is_none());
+    }
+
+    #[test]
+    fn missing_or_unreadable_journal_has_distinct_status() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ProtectionStatus::from_journal(Some(directory.path()), ProtectionStatus::RecoveryPending),
+            ProtectionStatus::Inactive
+        );
+        assert_eq!(
+            ProtectionStatus::from_journal(Some(Path::new("not-a-trusted-root")), ProtectionStatus::RecoveryPending),
+            ProtectionStatus::Unknown
+        );
+    }
+
     #[test]
     fn scm_shutdown_rejects_queued_requests_before_route_or_engine_operations() {
         let stopping=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1559,7 +2241,7 @@ mod tests {
     }
     #[test]
     fn damaged_registration_and_cancel_keep_distinct_installer_results() {
-        for (code,name) in [(20,"ServiceUpdateInterrupted"),(21,"ServiceStopTimeout"),(22,"ServiceRegistrationDamaged"),(23,"UserCancelled"),(24,"ServiceRestartRequired")] {
+        for (code,name) in [(20,"ServiceUpdateInterrupted"),(21,"ServiceStopTimeout"),(22,"ServiceRegistrationDamaged"),(23,"UserCancelled"),(24,"ServiceRestartRequired"),(30,"KillSwitchRecoveryPending")] {
             let error=maintenance_result(code).unwrap_err();assert_eq!(error.code,name);
             assert_eq!(maintenance_exit_code(&error),code as i32);
         }
@@ -1572,26 +2254,27 @@ mod tests {
     fn route_checks_are_coalesced_and_only_confirmed_loss_expires_the_session() {
         let now = std::time::Instant::now();
         let mut health = TunHealth::default();
-        let reads = std::cell::Cell::new(0);
+        let mut reads = 0;
         for ms in 0..1000 {
-            health.refresh(now + Duration::from_millis(ms), || {
-                reads.set(reads.get() + 1);
-                Ok(true)
-            });
+            let check = now + Duration::from_millis(ms);
+            if health.due(check) {
+                reads += 1;
+                health.record(check, Some(true));
+            }
         }
-        assert_eq!(reads.get(), 1);
+        assert_eq!(reads, 1);
         assert!(health.ready);
-        health.refresh(now + Duration::from_secs(1), || Ok(false));
+        let next = now + Duration::from_secs(1);
+        assert!(health.due(next));
+        health.record(next, Some(false));
         assert!(!health.ready);
         assert!(!health.lost(now + Duration::from_secs(5)));
-        health.refresh(now + Duration::from_secs(5), || {
-            Err(Error::new("fixture", "routes", "unavailable"))
-        });
+        health.record(now + Duration::from_secs(5), None);
         assert!(!health.lost(now + Duration::from_secs(20)));
-        health.refresh(now + Duration::from_secs(21), || Ok(false));
-        health.refresh(now + Duration::from_secs(26), || Ok(false));
+        health.record(now + Duration::from_secs(21), Some(false));
+        health.record(now + Duration::from_secs(26), Some(false));
         assert!(health.lost(now + Duration::from_secs(26)));
-        health.refresh(now + Duration::from_secs(27), || Ok(true));
+        health.record(now + Duration::from_secs(27), Some(true));
         assert!(health.ready);
         assert!(!health.lost(now + Duration::from_secs(28)));
     }
@@ -1790,6 +2473,7 @@ mod tests {
             session: String::new(),
             pid: 123,
             active: true,
+            protected: false,
         };
         let started = std::time::Instant::now();
         for _ in 0..1000 {

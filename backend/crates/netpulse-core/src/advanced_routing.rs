@@ -133,6 +133,9 @@ pub fn append_rules(rules: &mut Vec<Value>, p: &Preferences) {
         rules.push(rule);
     }
 }
+pub(crate) const FAKE_IPV4_RANGE: &str = "198.18.0.0/15";
+pub(crate) const FAKE_IPV6_RANGE: &str = "fc00::/18";
+
 pub fn apply(config: &mut Value, p: &Preferences) {
     let mut sets = BTreeSet::new();
     let mut remote = Vec::new();
@@ -153,7 +156,7 @@ pub fn apply(config: &mut Value, p: &Preferences) {
         config["dns"]["reverse_mapping"] = json!(true);
     }
     if p.fake_ip && p.effective_tun() {
-        config["dns"]["servers"].as_array_mut().unwrap().push(json!({"type":"fakeip","tag":"fakeip","inet4_range":"198.18.0.0/15","inet6_range":"fc00::/18"}));
+        config["dns"]["servers"].as_array_mut().unwrap().push(json!({"type":"fakeip","tag":"fakeip","inet4_range":FAKE_IPV4_RANGE,"inet6_range":FAKE_IPV6_RANGE}));
         if !config["dns"]["rules"].is_array() {
             config["dns"]["rules"] = json!([]);
         }

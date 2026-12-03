@@ -26,14 +26,16 @@ pub fn free_port() -> Result<u16> {
 /// Keep a split tunnel from advertising a default IPv6 route that its direct
 /// traffic cannot use. Global/blacklist VPNs retain server-side IPv6; an explicit
 /// dual-stack choice is always honored. Unknown capability never disables IPv6.
+pub(crate) fn tun_uses_ipv6(prefs: &Preferences, physical_ipv6: Option<bool>) -> bool {
+    match prefs.ipv6_mode.as_str() {
+        "ipv4_only" => false,
+        "dual_stack" => true,
+        _ => physical_ipv6 != Some(false) || !matches!(prefs.route_mode, RouteMode::Whitelist | RouteMode::Direct),
+    }
+}
+
 pub(crate) fn apply_ipv6_policy(config: &mut Value,prefs:&Preferences,physical_ipv6:Option<bool>) {
-    if !prefs.effective_tun() { return }
-    let ipv4_only=match prefs.ipv6_mode.as_str() {
-        "ipv4_only"=>true,
-        "dual_stack"=>false,
-        _=>physical_ipv6==Some(false)&&matches!(prefs.route_mode,RouteMode::Whitelist|RouteMode::Direct),
-    };
-    if !ipv4_only {return}
+    if !prefs.effective_tun() || tun_uses_ipv6(prefs, physical_ipv6) { return }
     if let Some(inbounds)=config["inbounds"].as_array_mut() {
         for inbound in inbounds.iter_mut().filter(|v|v["type"]=="tun") {
             if let Some(addresses)=inbound["address"].as_array_mut(){addresses.retain(|v|v.as_str().is_none_or(|s|!s.contains(':')))}
@@ -48,6 +50,78 @@ pub(crate) fn apply_ipv6_policy(config: &mut Value,prefs:&Preferences,physical_i
         for rule in rules.iter_mut().filter(|r|r["action"]=="resolve"){rule["strategy"]=json!("ipv4_only");}
     }
 }
+
+#[cfg(windows)]
+fn split_tun_lan_routes<'a>(
+    prefs: &Preferences,
+    view: Option<&'a crate::routes::NetworkView>,
+    mut interface_metric: impl FnMut(u32, bool) -> u32,
+) -> Vec<engine::LanRoute<'a>> {
+    if !prefs.effective_tun() || !matches!(prefs.route_mode, RouteMode::Whitelist | RouteMode::Blacklist) {
+        return Vec::new();
+    }
+    let Some(view) = view else { return Vec::new() };
+    let mut metrics = std::collections::BTreeMap::new();
+    let mut candidates: Vec<_> = crate::routes::on_link_lan_routes(view)
+        .map(|route| {
+            let index = route.interface.index;
+            let ipv4 = route.address.is_ipv4();
+            let metric = *metrics.entry((index, ipv4)).or_insert_with(|| interface_metric(index, ipv4));
+            (std::cmp::Reverse(route.prefix), route.metric.saturating_add(metric), index, route)
+        })
+        .collect();
+    candidates.sort_by_key(|candidate| (candidate.0, candidate.1, candidate.2));
+
+    let mut used_prefixes = std::collections::BTreeSet::new();
+    candidates.into_iter().filter_map(|(_, _, _, route)| {
+        used_prefixes.insert((route.address, route.prefix)).then(|| engine::LanRoute {
+            interface_index: route.interface.index,
+            interface_alias: &route.interface.alias,
+            cidr: format!("{}/{}", route.address, route.prefix),
+        })
+    }).collect()
+}
+
+#[cfg(windows)]
+fn configure_windows_outbounds(
+    config: &mut Value,
+    bridge: Option<&mut Value>,
+    prefs: &Preferences,
+    host: &str,
+    view: Option<&crate::routes::NetworkView>,
+) {
+    // Test connections for a switch also need to bypass an already active TUN.
+    let avoid_tun = prefs.effective_tun() || view.is_none_or(|view| {
+        view.interfaces.iter().any(|interface| {
+            interface.up && interface.alias.eq_ignore_ascii_case("NetPulse")
+        })
+    });
+    config["route"]["auto_detect_interface"] = json!(avoid_tun);
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !avoid_tun || loopback {
+        return;
+    }
+    let Some(view) = view else { return };
+    let Some(interface) = crate::routes::outbound_interface_in(view) else { return };
+    if let Some(xray) = bridge {
+        let index = usize::from(prefs.fragmentation.enabled);
+        let outbound = &mut xray["outbounds"][index];
+        if outbound["streamSettings"]["sockopt"].is_null() {
+            outbound["streamSettings"]["sockopt"] = json!({});
+        }
+        outbound["streamSettings"]["sockopt"]["interface"] = json!(interface.alias);
+    } else {
+        config["outbounds"][0]["bind_interface"] = json!(interface.alias);
+    }
+    // The local SOCKS bridge is deliberately left on loopback.
+    config["outbounds"][1]["bind_interface"] = json!(interface.alias);
+    if !crate::routes::interface_has_ipv6_default(view, &interface.alias) {
+        config["outbounds"][1]["domain_resolver"] =
+            json!({"server":"bootstrap","strategy":"prefer_ipv4"});
+    }
+}
+
 pub fn verify_xray(path: &Path) -> Result<()> {
     std::fs::File::open(path).map_err(|e| crate::engine::component_access_error(&path.to_string_lossy(), e))?;
     if crate::core_releases::verify_custom(path, "xray")? {
@@ -128,37 +202,23 @@ impl RuntimePlan {
             bridge = Some(xray);
             routed.outbound = json!({"type":"socks","server":"127.0.0.1","server_port":bridge_port,"username":"netpulse","password":password,"version":"5"});
         }
-        let mut config = engine::configuration(&routed, prefs, api_port, api_secret, proxy_secret)?;
-        let mut physical_ipv6 = None;
         #[cfg(windows)]
-        {
-            let host = profile.outbound["server"].as_str().unwrap_or("");
-            let loopback = host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            if !loopback && let Some(interface) = crate::routes::outbound_interface() {
-                if let Some(xray) = &mut bridge {
-                    let index = if prefs.fragmentation.enabled { 1 } else { 0 };
-                    let outbound = &mut xray["outbounds"][index];
-                    if outbound["streamSettings"]["sockopt"].is_null() {
-                        outbound["streamSettings"]["sockopt"] = json!({});
-                    }
-                    outbound["streamSettings"]["sockopt"]["interface"] = json!(interface);
-                } else {
-                    config["outbounds"][0]["bind_interface"] = json!(interface);
-                }
-                // The local SOCKS bridge is deliberately left on loopback.
-                config["outbounds"][1]["bind_interface"] = json!(interface);
-                if let Ok(view) = crate::routes::inspect() {
-                    physical_ipv6=Some(crate::routes::interface_has_ipv6_default(&view,&interface));
-                }
-                if physical_ipv6==Some(false) {
-                    config["outbounds"][1]["domain_resolver"] =
-                        json!({"server":"bootstrap","strategy":"prefer_ipv4"});
-                }
-            }
-        }
+        let view = crate::routes::inspect().ok();
+        #[cfg(windows)]
+        let lan_routes = split_tun_lan_routes(prefs, view.as_ref(), crate::routes::interface_metric);
+        #[cfg(not(windows))]
+        let lan_routes = [];
+        let mut config = engine::configuration_with_lan(&routed, prefs, api_port, api_secret, proxy_secret, &lan_routes)?;
+        #[cfg(windows)]
+        let physical_ipv6 = {
+            configure_windows_outbounds(
+                &mut config, bridge.as_mut(), prefs,
+                profile.outbound["server"].as_str().unwrap_or(""), view.as_ref(),
+            );
+            view.as_ref().map(crate::routes::has_ipv6_uplink)
+        };
+        #[cfg(not(windows))]
+        let physical_ipv6 = None;
         apply_ipv6_policy(&mut config,prefs,physical_ipv6);
         // Diagnostics always traverse the selected outbound, even if this GUI is
         // excluded by a process whitelist. Normal traffic retains its actual rules.
@@ -187,6 +247,40 @@ impl RuntimePlan {
             xray_path,
         })
     }
+    #[cfg(windows)]
+    pub(crate) fn protect_dns(
+        &mut self,
+        profile: &Profile,
+        prefs: &Preferences,
+    ) -> Result<Vec<crate::kill_switch::TransportPeer>> {
+        crate::kill_switch::FullTunProtection::validate_preferences(prefs)?;
+        let peers = crate::kill_switch::numeric_peers(profile, prefs, self.bridge.is_some())?;
+        let dns = &mut self.config["dns"];
+        let servers = dns["servers"].as_array_mut().unwrap();
+        // Both the VPN endpoint and its resolver are numeric, so a protected
+        // start never needs the Windows resolver to bootstrap either side.
+        servers.retain(|server| server["tag"] != "bootstrap");
+        servers.push(json!({
+            "type":"hosts","tag":"local-hosts",
+            "predefined":{"localhost":["127.0.0.1","::1"]}
+        }));
+        if !dns["rules"].is_array() {
+            dns["rules"] = json!([]);
+        }
+        dns["rules"].as_array_mut().unwrap().insert(0, json!({
+            "domain":["localhost"],"domain_suffix":[".local",".home.arpa"],
+            "action":"route","server":"local-hosts"
+        }));
+        self.config["route"]["default_domain_resolver"] = json!("resolver");
+        let direct = &mut self.config["outbounds"][1];
+        // Protected direct routing is for LAN and loopback. Resolve known
+        // names from hosts without sending the local name over the tunnel.
+        let mut local = direct["domain_resolver"].as_object().cloned().unwrap_or_default();
+        local.insert("server".into(), json!("local-hosts"));
+        direct["domain_resolver"] = Value::Object(local);
+        Ok(peers)
+    }
+
     pub fn validate(&self, engine_path: &Path) -> Result<()> {
         engine::verify_engine(engine_path)?;
         if let Some(c) = &self.bridge {
@@ -474,17 +568,26 @@ pub fn install_xray(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&dest).map_err(|e| Error::io("xray-directory", e))?;
     let temporary = dest.join(format!("xray-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let file = archive.by_name("xray.exe").map_err(|_| {
+        let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
+        let file = archive.by_name_with_options("xray.exe", options).map_err(|_| {
             Error::new(
                 "EngineArchiveInvalid",
                 "xray-extract",
                 "xray.exe missing from archive",
             )
         })?;
+        const LIMIT: u64 = 100 * 1024 * 1024;
+        if !file.is_file() || file.is_symlink() || file.size() > LIMIT {
+            return Err(Error::new("EngineArchiveInvalid", "xray-extract", "Invalid Xray executable entry"));
+        }
+        let expected = file.size();
         let mut out =
             std::fs::File::create(&temporary).map_err(|e| Error::io("xray-extract", e))?;
-        std::io::copy(&mut file.take(100 * 1024 * 1024), &mut out)
+        let copied = std::io::copy(&mut file.take(LIMIT + 1), &mut out)
             .map_err(|e| Error::io("xray-extract", e))?;
+        if copied != expected {
+            return Err(Error::new("EngineArchiveInvalid", "xray-extract", "Xray entry size does not match the archive"));
+        }
         drop(out);
         verify_xray(&temporary)?;
         std::fs::rename(&temporary, dest.join("xray.exe")).map_err(|e| Error::io("xray-install", e))
@@ -634,6 +737,239 @@ mod runtime_policy_tests {
         let profile=crate::imports::parse_uri("socks5://127.0.0.1:1080").unwrap();
         engine::configuration(&profile,p,23450,"api","proxy").unwrap()
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_dns_keeps_only_the_vpn_resolver_and_local_hosts() {
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080").unwrap();
+        for fake_ip in [false, true] {
+            let prefs = Preferences {
+                tun: true, dns_route: "vpn".into(), fake_ip,
+                dns: crate::model::Dns::Udp { server: "192.0.2.53".into() },
+                ..Default::default()
+            };
+            let mut plan = RuntimePlan::new(Path::new("sing-box.exe"), &profile, &prefs, 23450, "api", "probe", [23451, 23452]).unwrap();
+            assert_eq!(plan.config["route"]["default_domain_resolver"], "bootstrap");
+            plan.config["outbounds"][1]["domain_resolver"] =
+                json!({"server":"bootstrap","strategy":"prefer_ipv4"});
+            plan.protect_dns(&profile, &prefs).unwrap();
+            let servers = plan.config["dns"]["servers"].as_array().unwrap();
+            assert!(servers.iter().all(|server| server["type"] != "local" && server["tag"] != "bootstrap"));
+            assert_eq!(servers[0]["detour"], "proxy");
+            assert_eq!(servers.iter().any(|server| server["type"] == "fakeip"), fake_ip);
+            assert_eq!(plan.config["dns"]["rules"][0]["server"], "local-hosts");
+            assert_eq!(plan.config["route"]["default_domain_resolver"], "resolver");
+            assert_eq!(plan.config["outbounds"][1]["domain_resolver"], json!({"server":"local-hosts","strategy":"prefer_ipv4"}));
+            if let Some(engine) = std::env::var_os("NETPULSE_TEST_ENGINE") {
+                plan.validate(Path::new(&engine)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Pinned sing-box, loopback DNS and VPN relay only. Does not change TUN or system DNS."]
+    fn protected_dns_does_not_send_a_direct_query_after_vpn_loss() {
+        use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+        use std::io::ErrorKind;
+
+        fn query(id: u16, host: &str) -> Vec<u8> {
+            let [high, low] = id.to_be_bytes();
+            let mut packet = vec![high, low, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in host.split('.') {
+                packet.push(label.len() as u8);
+                packet.extend_from_slice(label.as_bytes());
+            }
+            packet.extend_from_slice(&[0, 0, 1, 0, 1]);
+            packet
+        }
+        fn wait_tcp(port: u16) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+                assert!(Instant::now() < deadline, "the fixture did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let engine = PathBuf::from(std::env::var_os("NETPULSE_TEST_ENGINE").unwrap());
+        engine::verify_engine(&engine).unwrap();
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        upstream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let relay_port = free_port().unwrap();
+        let relay_config = json!({
+            "inbounds":[{"type":"socks","tag":"lab-vpn","listen":"127.0.0.1","listen_port":relay_port}],
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"final":"direct"}
+        });
+        let mut relay = Engine::spawn(&engine, &relay_config, false).unwrap();
+        wait_tcp(relay_port);
+
+        let profile = crate::imports::parse_uri(&format!("socks5://127.0.0.1:{relay_port}")).unwrap();
+        let prefs = Preferences {
+            tun: true, dns_route: "vpn".into(), proxy_port: free_port().unwrap(),
+            dns: crate::model::Dns::Udp { server: "127.0.0.1".into() },
+            ..Default::default()
+        };
+        let api_port = free_port().unwrap();
+        let mut plan = RuntimePlan::new(&engine, &profile, &prefs, api_port, "api", "probe",
+            [free_port().unwrap(), free_port().unwrap()]).unwrap();
+        plan.protect_dns(&profile, &prefs).unwrap();
+        let dns_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let inbounds = plan.config["inbounds"].as_array_mut().unwrap();
+        inbounds.retain(|inbound| inbound["type"] != "tun");
+        inbounds.push(json!({"type":"direct","tag":"lab-dns","listen":"127.0.0.1","listen_port":dns_port,"network":"udp"}));
+        plan.config["route"]["rules"].as_array_mut().unwrap().insert(0, json!({"inbound":"lab-dns","action":"hijack-dns"}));
+        plan.config["dns"]["servers"][0]["server_port"] = json!(upstream.local_addr().unwrap().port());
+        plan.config["dns"]["timeout"] = json!("1s");
+        plan.validate(&engine).unwrap();
+        let mut front = plan.start(&engine).unwrap();
+        wait_tcp(api_port);
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.connect((Ipv4Addr::LOCALHOST, dns_port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reply = [0; 2048];
+        client.send(&query(1, "localhost")).unwrap();
+        let length = client.recv(&mut reply).unwrap();
+        assert_eq!(&reply[..2], &[0, 1]);
+        assert_eq!(&reply[length - 4..length], &[127, 0, 0, 1]);
+
+        for (id, host) in [(4, "netpulse-dns-fixture.local"), (5, "netpulse-dns-fixture.home.arpa")] {
+            client.send(&query(id, host)).unwrap();
+            let length = client.recv(&mut reply).unwrap();
+            assert!(length >= 12);
+            assert_eq!(&reply[..2], &id.to_be_bytes());
+            assert_eq!(&reply[6..8], &[0, 0]);
+        }
+        let expected_query = query(2, "before-vpn-loss.invalid");
+        client.send(&expected_query).unwrap();
+        let mut received = [0; 2048];
+        let (length, source) = upstream.recv_from(&mut received).unwrap();
+        assert!(length >= expected_query.len());
+        assert_eq!(&received[12..expected_query.len()], &expected_query[12..]);
+        let (_, connections) = crate::playground::sockets(relay.pid(), &engine.to_string_lossy()).unwrap();
+        assert!(connections.iter().any(|connection| {
+            connection.network == "udp" && connection.local.parse::<std::net::SocketAddr>().is_ok_and(|bound| {
+                bound.port() == source.port() && (bound.ip() == source.ip() || bound.ip().is_unspecified())
+            })
+        }), "the DNS query must originate from the simulated VPN peer");
+        let mut answer = vec![received[0], received[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        answer.extend_from_slice(&expected_query[12..]);
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+        upstream.send_to(&answer, source).unwrap();
+        let length = client.recv(&mut reply).unwrap();
+        assert_eq!(&reply[..2], &[0, 2]);
+        assert_eq!(&reply[length - 4..length], &[192, 0, 2, 42]);
+
+        relay.stop().unwrap();
+        client.send(&query(3, "after-vpn-loss.invalid")).unwrap();
+        match client.recv(&mut reply) {
+            Ok(length) => {
+                assert!(length >= 12);
+                assert_eq!(&reply[..2], &[0, 3]);
+                assert_ne!(reply[3] & 15, 0);
+                assert_eq!(&reply[6..8], &[0, 0]);
+            }
+            Err(error) => assert!(matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)),
+        }
+        upstream.set_nonblocking(true).unwrap();
+        assert_eq!(upstream.recv_from(&mut received).unwrap_err().kind(), ErrorKind::WouldBlock,
+            "the owned resolver received a direct query after VPN loss");
+        front.stop().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn split_tun_preserves_on_link_lan_routes_on_their_own_interfaces() {
+        use crate::routes::{Interface, NetworkView, Route};
+        let interface = |index, alias: &str, description: &str, up| Interface {
+            index, luid: u64::from(index), alias: alias.into(), description: description.into(),
+            guid: String::new(), up, kind: 6,
+        };
+        let route = |index, destination: &str, prefix, gateway: &str| Route {
+            index, luid: u64::from(index), destination: destination.into(), prefix,
+            gateway: gateway.into(), ..Default::default()
+        };
+        let view = NetworkView {
+            interfaces: vec![
+                interface(10, "Primary Wi-Fi", "", true),
+                interface(20, "Storage Ethernet", "", true),
+                interface(30, "Other VPN", "Wintun adapter", true),
+                interface(40, "Offline", "", false),
+            ],
+            routes: vec![
+                route(10, "192.168.0.0", 16, "0.0.0.0"),
+                route(10, "192.168.5.0", 24, "0.0.0.0"),
+                route(20, "192.168.5.0", 24, "0.0.0.0"),
+                route(20, "fd12:3456::", 64, "::"),
+                route(20, "10.10.0.0", 16, "192.168.5.1"),
+                route(20, "198.51.100.0", 24, "0.0.0.0"),
+                route(30, "10.20.0.0", 16, "0.0.0.0"),
+                route(40, "172.20.0.0", 16, "0.0.0.0"),
+            ],
+        };
+        let profile = crate::imports::parse_uri("socks5://127.0.0.1:1080").unwrap();
+        for mode in [RouteMode::Whitelist, RouteMode::Blacklist] {
+            let prefs = Preferences {
+                tun: true, route_mode: mode.clone(), fake_ip: true,
+                bypass_domains: vec!["storage.home.arpa".into()],
+                routing_rules: vec![crate::advanced_routing::Rule {
+                    enabled: true, kind: "cidr".into(), value: "192.168.5.80/32".into(),
+                    action: "reject".into(),
+                }],
+                ..Default::default()
+            };
+            let routes = split_tun_lan_routes(&prefs, Some(&view), |index, _| if index == 10 { 20 } else { 5 });
+            let selected: Vec<_> = routes.iter().map(|route| (route.cidr.as_str(), route.interface_alias)).collect();
+            assert_eq!(selected, [
+                ("fd12:3456::/64", "Storage Ethernet"),
+                ("192.168.5.0/24", "Storage Ethernet"),
+                ("192.168.0.0/16", "Primary Wi-Fi"),
+            ]);
+            let config = engine::configuration_with_lan(&profile, &prefs, 25004, "api", "proxy", &routes).unwrap();
+            if let Some(engine) = std::env::var_os("NETPULSE_TEST_ENGINE") {
+                Engine::validate(Path::new(&engine), &config).unwrap();
+            }
+            let outbounds = config["outbounds"].as_array().unwrap();
+            assert_eq!(outbounds[2], json!({"type":"direct","tag":"lan-20","bind_interface":"Storage Ethernet"}));
+            assert_eq!(outbounds[3], json!({"type":"direct","tag":"lan-10","bind_interface":"Primary Wi-Fi"}));
+            let rules = config["route"]["rules"].as_array().unwrap();
+            let first_lan = rules.iter().position(|rule| rule["outbound"] == "lan-20").unwrap();
+            assert!(rules[..first_lan].iter().any(|rule| rule["action"] == "reject"));
+            assert_eq!(rules[first_lan]["rules"][1]["ip_cidr"], json!(["fd12:3456::/64"]));
+            assert_eq!(rules[first_lan + 1]["rules"][1]["ip_cidr"], json!(["192.168.5.0/24"]));
+            assert!(rules[first_lan]["rules"][0].to_string().contains(crate::advanced_routing::FAKE_IPV6_RANGE));
+            assert_eq!(config["route"]["final"], if mode == RouteMode::Whitelist { "direct" } else { "proxy" });
+        }
+        let full = Preferences { tun: true, ..Default::default() };
+        assert!(split_tun_lan_routes(&full, Some(&view), |_, _| 0).is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn system_proxy_uses_windows_routes_unless_netpulse_tun_is_active() {
+        use crate::routes::{Interface, NetworkView, Route};
+        let prefs = Preferences { system_proxy: true, ..Default::default() };
+        let mut view = NetworkView {
+            interfaces: vec![
+                Interface { index: 10, luid: 10, guid: String::new(), alias: "Fixture Ethernet".into(), up: true, description: String::new(), kind: 6 },
+                Interface { index: 20, luid: 20, guid: String::new(), alias: "NetPulse".into(), up: false, description: "Wintun".into(), kind: 53 },
+            ],
+            routes: vec![Route { luid: 10, destination: "0.0.0.0".into(), ..Default::default() }],
+        };
+        for (tun, active, avoid_tun) in [(false, false, false), (true, false, true), (false, true, true)] {
+            view.interfaces[1].up = active;
+            let prefs = Preferences { tun, ..prefs.clone() };
+            let mut config = config(&prefs);
+            let mut bridge = json!({"outbounds":[{"streamSettings":{}}]});
+            configure_windows_outbounds(&mut config, Some(&mut bridge), &prefs, "fixture.invalid", Some(&view));
+            assert_eq!(config["route"]["auto_detect_interface"], avoid_tun);
+            assert_eq!(config["outbounds"][1]["bind_interface"].as_str(), avoid_tun.then_some("Fixture Ethernet"));
+            assert_eq!(bridge["outbounds"][0]["streamSettings"]["sockopt"]["interface"].as_str(), avoid_tun.then_some("Fixture Ethernet"));
+            assert!(config["outbounds"][0]["bind_interface"].is_null());
+        }
+    }
+
     #[test]
     fn ipv6_auto_respects_direct_capability_and_explicit_choices() {
         for (mode,route,physical,only4) in [

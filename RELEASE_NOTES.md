@@ -1,13 +1,15 @@
-# NetPulse 1.0.10
+# NetPulse 1.1.0
 
-[<kbd>Русский</kbd>](docs/ru/releases/v1.0.10.md)
+[<kbd>Русский</kbd>](https://github.com/HACKYASHER/NetPulse/blob/v1.1.0/docs/ru/releases/v1.1.0.md)
 
-The refreshed 1.0.10 installer bundles official [Xray 26.11.9](https://github.com/XTLS/Xray-core/releases/tag/v26.11.9). The theme selector is translated, and Interface animations now uses the same switch as the other settings. If you already have 1.0.10, run the updated installer and choose **Update**. The updater only offers newer version numbers.
+- The EXE list hands scrolling back to the routing page at its edges, so you can reach the site rules with the same mouse wheel.
+- Subscription headers show expiry, traffic usage and server count. Refresh has a circular arrow, and latency testing has a gauge and a **Ping** label.
+- Overview combines download, upload and active connections in one three-minute chart. Connection counts have their own scale.
+- The Main journal includes all sources and provides severity filters. Auto-update can be paused independently of following the latest entry. Logs are retained for five days.
+- Routing, Network and Playground are in Settings. The About page collects version and update information. Connection details show public IP and approximate location, and latency results distinguish timeouts from other failures.
+- The portable ZIP keeps its runtime and profile in the extracted folder and uses System Proxy. Use the installer for TUN.
+- Bundled engines are official sing-box 1.14.7 and Xray 26.11.9. The Rust ZIP dependency was updated to 9.9.0.
 
-- Diagnostics checks Windows after a connection error or a failed periodic VPN HTTPS probe. The report covers system proxy, routes, the TUN adapter and MTU, the time service, estimated clock drift, and differences between saved network settings and the running session.
-- The file audit names missing or unreadable client, TUN service and engine files. Repair buttons restore working engines from the bundled copies or run TUN maintenance. Use the official setup to repair the client or bundled files.
-- An animated NetPulse indicator appears while connecting, running diagnostics or downloading. Navigation, buttons, switches, menus and dialogs have transitions. Turn off **Interface animations** in Settings to disable the effects.
-- The controller stops updating the tray menu once the menu is destroyed during shutdown.
-- Activity keeps log prefixes left aligned and resets horizontal scroll when jumping to the latest entry. If the log file changes while loading history, Activity reloads from the newest entries. Failed date reads can be retried, and responses for a closed view are discarded.
+Kill Switch is available for full TUN with Windows elevation. The remaining live-service and traffic-capture verification is recorded in the release report.
 
-[Release verification](VERIFICATION.md) · [Compare with 1.0.9](https://github.com/HACKYASHER/NetPulse/compare/v1.0.9...v1.0.10)
+[Verification](https://github.com/HACKYASHER/NetPulse/blob/v1.1.0/VERIFICATION.md) · [Compare with 1.0.10](https://github.com/HACKYASHER/NetPulse/compare/v1.0.10...v1.1.0)

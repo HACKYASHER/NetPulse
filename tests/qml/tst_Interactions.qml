@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtTest
 import "../../qml" as Client
 import "../../qml/LogText.js" as LogText
+import "../../qml/LatencyText.js" as LatencyText
 
 Item {
     width: 1000; height: 800
@@ -17,12 +18,27 @@ ApplicationWindow {
     property color bgColor: light ? "#f5f6fa" : "#10121c"
     property color accentColor: "#8775ff"
     property var prefs: ({applications:[]})
+    property bool english: false
+    property var job: null
+    property bool diagnosticRunning: false
+    property string profileSearch: ""
+    property string sourceFilter: "all"
+    property int serverSort: 0
+    property var pingedProfiles: []
+    property string refreshedSubscription: ""
+    property var subscriptions: [{id: "subscription", name: "Fixture", interval_hours: 24,
+        usage: {upload: 100, download: 200, total: 1000, expire: 0}}]
+    property var profiles: [
+        {id: "one", name: "Germany 1", host: "one.invalid", port: 443, protocol: "vless", subscription_id: "subscription"},
+        {id: "two", name: "Germany 2", host: "two.invalid", port: 443, protocol: "vless", subscription_id: "subscription"}
+    ]
     property int nextRequest: 1
     function busy(method) { return false }
     function logMessage(event) { return event.message }
     function toast(message) {}
     function call(method,params,done) {
         var id=String(nextRequest++)
+        if (method === "update_subscription") refreshedSubscription = params.id
         Qt.callLater(function(){
             if(!done)return
             if(method==="log_days")done(["2026-10-25"])
@@ -33,10 +49,20 @@ ApplicationWindow {
     }
     QtObject { id: mockBridge; signal completed(string id,string method,var result,var error); function copyText(text){} }
     Loader { id: activityLoader; x:20; y:85; width:900; height:650; z:20; active:false; sourceComponent: Component { Client.ActivityView { appWindow:win;bridge:mockBridge } } }
+    Loader {
+        id: serversLoader
+        x: 20; y: 120; width: 710; z: 30; active: false
+        sourceComponent: Component { Client.ServersView { appWindow: win; bridge: mockBridge } }
+    }
+    Component { id: trafficFixture; Client.TrafficGraph { appWindow: win } }
     function exe(path) { return path }
     function save(patch) { prefs=Object.assign({},prefs,patch) }
-    function routingApps() { var rows=[];for(var i=0;i<50;++i)rows.push({name:"App "+i,path:"app"+i+".exe"});return rows }
-    function tr(ru,en) { return ru }
+    property int routingAppCount: 50
+    function routingApps() { var rows=[];for(var i=0;i<routingAppCount;++i)rows.push({name:"App "+i,path:"app"+i+".exe"});return rows }
+    function tr(ru,en) { return english ? en : ru }
+    function pinned(id) { return false }
+    function serverGroups() { return [Object.assign({}, subscriptions[0], {items: profiles, total_count: profiles.length})] }
+    function testServers(ids) { pingedProfiles = ids }
     function cleanName(name) { return name }
     function bytes(value) { return String(value)+" B" }
     Client.ServerPicker { id: serverPicker; x: 260; y: 20; appWindow: win; profiles: [{id:"fi",name:"Finland",host:"fi.example",port:443,protocol:"vless"},{id:"de",name:"Germany",host:"de.example",port:443,protocol:"vless"}]; onChosen: function(id){selectedProfile=profiles.find(function(p){return p.id===id});closePicker()} }
@@ -44,8 +70,9 @@ ApplicationWindow {
     Client.Choice { id: choice; x: 20; y: 20; width: 210; model: ["Авто","sing-box","Xray"]; values: ["auto","sing-box","xray"] }
     Client.ConnectionModes { id: modes; x: 20; y: 100; width: 900; onChanged: function(tun,proxy){modes.tun=tun;modes.proxy=proxy} }
     Client.ConsoleView { id: logView; x: 20; y: 330; width: 800; height: 350; appWindow: win; sourceKey: "test" }
-    Flickable { id: outer; x: 840; y: 330; width: 140; height: 300; contentWidth: width; contentHeight: 1000; clip: true
-        Client.RoutingApplications { id: routing; appWindow: win; width: 140; height: 250 }
+    ScrollView { id: outer; x: 840; y: 330; width: 140; height: 300; contentWidth: availableWidth; contentHeight: 1000; clip: true
+        Client.RoutingApplications { id: routing; appWindow: win; y: 45; width: outer.availableWidth; height: 250 }
+        Label { id: domainRules; y: routing.y + routing.height + 16; text: "Domain rules" }
     }
     Client.ThemedMenu { id: themeMenu; parent: win.contentItem; appWindow: win
         Client.ThemedMenuItem { id: themeItem; appWindow: win; text: "Настройки подписки" }
@@ -124,6 +151,33 @@ ApplicationWindow {
             mouseMove(vertical,vertical.width/2,30,80)
             mouseRelease(vertical,vertical.width/2,30)
             tryVerify(function(){return viewport.contentY<viewport.contentHeight-viewport.height-10})
+        }
+        function test_11_ping_status_and_selected_server() {
+            compare(LatencyText.format(null, null, false), "—")
+            compare(LatencyText.format(null, "timeout", false), "Тайм-аут")
+            compare(LatencyText.format(null, "timeout", true), "Timed out")
+            compare(LatencyText.format(null, "failed", false), "N/A")
+            compare(LatencyText.format(24.7, "success", true), "25 ms")
+
+            var previousProfiles = serverPicker.profiles
+            var previousSelection = serverPicker.selectedProfile
+            var profile = {id: "timeout", name: "Fixture", host: "127.0.0.1",
+                           port: 1080, protocol: "socks", latency_ms: null, latency_status: "timeout"}
+            try {
+                serverPicker.profiles = [profile]
+                serverPicker.selectedProfile = profile
+                serverPicker.clicked()
+                var list = findChild(serverPicker, "quickServerList")
+                verify(list !== null)
+                tryVerify(function() { return list.itemAtIndex(0) !== null })
+                var latency = findChild(list.itemAtIndex(0), "quickServerLatency")
+                compare(latency.text, "Тайм-аут")
+            } finally {
+                serverPicker.closePicker()
+                tryCompare(findChild(serverPicker, "quickServerDialog"), "visible", false)
+                serverPicker.profiles = previousProfiles
+                serverPicker.selectedProfile = previousSelection
+            }
         }
         function test_06_console_edge_selection_and_plain_copy() {
             var row="select text ".repeat(80)+"LAST COLUMN"
@@ -233,14 +287,119 @@ ApplicationWindow {
             usage.usage=null
             verify(usage.expiryText.indexOf("не передан")>0)
         }
-        function test_04_nested_routing_wheel_stays_in_application_list() {
-            var list=findChild(routing,"routingApplications")
-            mouseWheel(list,65,120,0,-120)
-            tryVerify(function(){return list.contentY>0})
-            compare(outer.contentY,0)
-            list.contentY=list.contentHeight-list.height
-            mouseWheel(list,65,120,0,-120)
-            wait(30);compare(outer.contentY,0)
+        function test_04_routing_wheel_moves_page_at_both_list_edges() {
+            var list = findChild(routing, "routingApplications")
+            var page = outer.contentItem
+            list.positionViewAtBeginning()
+            page.contentY = page.originY
+            mouseWheel(list, 65, 120, 0, -120)
+            tryVerify(function() { return list.contentY > list.originY })
+            tryCompare(list, "moving", false)
+            compare(page.contentY, page.originY)
+
+            list.positionViewAtEnd()
+            tryCompare(list, "atYEnd", true)
+            mouseWheel(list, 65, 120, 0, -120)
+            tryVerify(function() { return domainRules.mapToItem(outer, 0, 0).y < outer.availableHeight })
+            tryCompare(page, "moving", false)
+            verify(list.atYEnd)
+
+            var pagePosition = page.contentY
+            mouseWheel(list, 65, 160, 0, 120)
+            tryCompare(list, "atYEnd", false)
+            tryCompare(list, "moving", false)
+            compare(page.contentY, pagePosition)
+
+            list.positionViewAtBeginning()
+            tryCompare(list, "atYBeginning", true)
+            page.contentY = page.originY + 65
+            mouseWheel(list, 65, 120, 0, 120)
+            tryVerify(function() { return page.contentY < page.originY + 65 })
+            tryCompare(page, "moving", false)
+            verify(list.atYBeginning)
+        }
+        function test_08_subscription_header_and_ping() {
+            serversLoader.active = true
+            try {
+                tryCompare(serversLoader, "status", Loader.Ready)
+                var view = serversLoader.item
+                var header = findChild(view, "subscriptionHeader")
+                var expiry = findChild(view, "subscriptionExpiry")
+                var traffic = findChild(view, "subscriptionTraffic")
+                var count = findChild(view, "subscriptionServerCount")
+                var ping = findChild(view, "subscriptionPing")
+                var refresh = findChild(view, "subscriptionRefresh")
+                var refreshIcon = findChild(refresh, "subscriptionRefreshIcon")
+                verify(header && expiry && traffic && count && ping && refresh && refreshIcon)
+                tryCompare(refreshIcon, "available", true)
+                for (var width of [710, 920]) {
+                    serversLoader.width = width
+                    waitForRendering(view)
+                    var fields = [expiry, traffic, count, refresh, ping]
+                    for (var i = 0; i < fields.length; ++i) {
+                        var item = fields[i], position = item.mapToItem(header, 0, 0)
+                        verify(position.y >= 0 && position.y + item.height <= header.height + 1)
+                        if (i > 0)
+                            verify(position.x >= fields[i - 1].mapToItem(header, fields[i - 1].width, 0).x)
+                    }
+                    verify(ping.mapToItem(header, ping.width, 0).x <= header.width)
+                }
+                compare(expiry.text, "Без срока действия")
+                compare(count.text, "2 сервера")
+                compare(refresh.text, "Обновить подписку")
+                mouseClick(refresh)
+                compare(win.refreshedSubscription, "subscription")
+                compare(ping.text, "Пинг")
+                compare(view.serverCountText(11), "11 серверов")
+                mouseClick(ping)
+                compare(win.pingedProfiles, ["one", "two"])
+                win.english = true
+                compare(count.text, "2 servers")
+                compare(ping.text, "Ping")
+                compare(view.serverCountText(1), "1 server")
+            } finally {
+                win.english = false
+                serversLoader.active = false
+            }
+        }
+        function test_08_traffic_graph_keeps_rates_and_connection_counts_separate() {
+            var graph = createTemporaryObject(trafficFixture, win.contentItem, {width: 700, y: 130})
+            verify(graph !== null)
+            compare(findChild(graph, "trafficDownload").value, "—")
+            graph.connected = true
+            graph.metrics = {download_bps: 2000, upload_bps: 600, connections: 15,
+                download_total: 3000, upload_total: 900}
+            graph.samples = [
+                {time: 1000, down: 1000, up: 400, connections: 9},
+                {time: 2000, down: 2000, up: 600, connections: 15},
+                {time: 3000, down: 1800, up: 500, connections: null}
+            ]
+            compare(graph.peak, 2000)
+            compare(graph.connectionPeak, 15)
+            verify(graph.hasConnections)
+            compare(findChild(graph, "trafficDownload").value, "2000 B/s")
+            compare(findChild(graph, "trafficUpload").value, "600 B/s")
+            compare(findChild(graph, "trafficConnections").value, "15")
+            graph.connected = false
+            compare(findChild(graph, "trafficConnections").value, "—")
+            compare(graph.connectionPeak, 15)
+        }
+        function test_04_routing_wheel_moves_page_when_the_list_fits() {
+            var list = findChild(routing, "routingApplications")
+            var page = outer.contentItem
+            win.routingAppCount = 2
+            tryCompare(list, "count", 2)
+            tryVerify(function() { return list.contentHeight < list.height })
+            list.positionViewAtBeginning()
+            page.contentY = page.originY
+            try {
+                mouseWheel(list, 65, 60, 0, -120)
+                tryVerify(function() { return page.contentY > page.originY })
+                compare(list.contentY, list.originY)
+            } finally {
+                win.routingAppCount = 50
+                page.contentY = page.originY
+            }
         }
         function test_05_light_menu_hover_and_hidden_actions() {
             win.light=true;themeMenu.popup(250,250)

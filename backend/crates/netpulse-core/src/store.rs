@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     imports::{ImportReport, Parsed},
-    model::{Preferences, Profile, ProfileSummary},
+    model::{LatencyStatus, Preferences, Profile, ProfileSummary},
     vault,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,12 +33,19 @@ pub fn now() -> u64 {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LogEvent {
+    #[serde(alias = "i")]
     pub id: String,
+    #[serde(alias = "t")]
     pub timestamp: u64,
+    #[serde(alias = "l")]
     pub level: String,
+    #[serde(alias = "s")]
     pub subsystem: String,
+    #[serde(alias = "g")]
     pub stage: String,
+    #[serde(alias = "c")]
     pub code: String,
+    #[serde(alias = "m")]
     pub message: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -297,14 +304,12 @@ impl Store {
                             .map(|v| v.round() as u64);
                         summary.latency_method = v["method"].as_str().map(str::to_owned);
                         summary.latency_at = v["timestamp"].as_u64();
-                        summary.latency_status = Some(
-                            if summary.latency_ms.is_some() {
-                                "success"
-                            } else {
-                                "failed"
-                            }
-                            .into(),
-                        );
+                        summary.latency_status = Some(LatencyStatus::from_measurement(
+                            summary.latency_ms.is_some(),
+                            v["timeouts"].as_u64().unwrap_or_default(),
+                            v["failures"].as_u64().unwrap_or_default(),
+                            v["error"]["code"].as_str(),
+                        ));
                     }
                     summary
                 })
@@ -773,7 +778,7 @@ impl Store {
             )
         })
     }
-    pub fn add_measurement(&self, kind: &str, value: &serde_json::Value) -> Result<()> {
+    pub fn log_measurement(&self, value: &serde_json::Value) {
         if let Some(raw) = value.get("error").filter(|v| !v.is_null())
             && let Ok(error) = serde_json::from_value::<crate::Error>(raw.clone())
         {
@@ -805,6 +810,25 @@ impl Store {
             );
         }
 
+    }
+
+    pub fn record_profile_latency(&self, value: &serde_json::Value) -> Result<()> {
+        self.log_measurement(value);
+        if let Some((id, method)) = latency_key(value) {
+            let raw = Zeroizing::new(serde_json::to_vec(value).map_err(|_| {
+                Error::new("MeasurementInvalid", "diagnostics-save", "Invalid diagnostic result")
+            })?);
+            self.db.execute(
+                "INSERT INTO profile_latency(profile_id,method,sealed) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM profiles WHERE id=?1) ON CONFLICT(profile_id,method) DO UPDATE SET sealed=excluded.sealed",
+                params![id, method, vault::seal(&raw)?],
+            ).map_err(db)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn add_measurement(&self, kind: &str, value: &serde_json::Value) -> Result<()> {
+        self.log_measurement(value);
         if !["latency", "speed", "mtu", "mtu_tuning"].contains(&kind) {
             return Err(Error::new(
                 "MeasurementKind",
@@ -1496,6 +1520,40 @@ mod tests {
         prefs.ping_method="tcp_connect_rtt".into();store.save_preferences(&prefs).unwrap();assert_eq!(store.profiles().unwrap()[0].latency_ms,Some(15));
         store.add_measurement("latency",&serde_json::json!({"profile_id":first,"method":"tcp_connect_rtt","avg_ms":null,"timestamp":999,"note":"measured outside NetPulse TUN"})).unwrap();assert!(store.profiles().unwrap()[0].latency_ms.is_none());
     }
+    #[test]
+    fn saved_ping_distinguishes_timeout_unavailable_and_success_after_restart() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        let mut store = Store::open(&path).unwrap();
+        store.import(crate::imports::parse(
+            "socks5://127.0.0.1:1080#Timeout\nsocks5://127.0.0.1:1081#Unavailable\nsocks5://127.0.0.1:1082#Success\nsocks5://127.0.0.1:1083#Untested"
+        ).unwrap(), None).unwrap();
+        let profiles = store.profiles().unwrap();
+        let results = [
+            json!({"avg_ms": null, "error": {"code": "LatencyTimeout"}}),
+            json!({"avg_ms": null, "timeouts": 1, "failures": 1, "error": {"code": "LatencyTimeout"}}),
+            json!({"avg_ms": 24.7, "timeouts": 1, "failures": 0}),
+        ];
+        for (profile, mut result) in profiles.iter().zip(results) {
+            result["profile_id"] = json!(profile.id);
+            result["method"] = json!("tcp_connect_rtt");
+            result["note"] = json!("TCP handshake outside NetPulse TUN");
+            store.record_profile_latency(&result).unwrap();
+        }
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let profiles = store.profiles().unwrap();
+        assert_eq!(profiles[0].latency_status, Some(LatencyStatus::Timeout));
+        assert_eq!(profiles[0].latency_ms, None);
+        assert_eq!(profiles[1].latency_status, Some(LatencyStatus::Failed));
+        assert_eq!(profiles[2].latency_status, Some(LatencyStatus::Success));
+        assert_eq!(profiles[2].latency_ms, Some(25));
+        assert_eq!(profiles[3].latency_status, None);
+    }
+
     #[test]
     fn server_summary_uses_https_measurements_only() {
         let dir = tempfile::tempdir().unwrap();

@@ -115,7 +115,10 @@ pub fn append(directory: &Path, event: &LogEvent) -> Result<()> {
     let folder = root.join(date(event.timestamp));
     crate::layout::normal_directory(&folder)?;
     std::fs::create_dir_all(&folder).map_err(|e| Error::io("audit-directory", e))?;
-    let mut bytes = serde_json::to_vec(event)
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "i": event.id, "t": event.timestamp, "l": event.level,
+        "s": event.subsystem, "g": event.stage, "c": event.code, "m": event.message,
+    }))
         .map_err(|_| Error::new("AuditSerialize", "audit", "Could not encode audit event"))?;
     bytes.push(b'\n');
     write(&folder, "main", &bytes)?;

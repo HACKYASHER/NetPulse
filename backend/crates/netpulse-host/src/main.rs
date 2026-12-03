@@ -80,7 +80,14 @@ fn run() -> Result<()> {
     }
     if args.get(1).is_some_and(|v|v=="--profile-paths") {
         let exe=std::env::current_exe().map_err(|e|Error::io("layout",e))?;
-        println!("{}",serde_json::json!({"sources":netpulse_core::install_paths::profile_sources(exe.parent().unwrap())?}));return Ok(());
+        let root = exe.parent().unwrap();
+        let sources = if netpulse_core::layout::is_portable(root) {
+            Vec::new()
+        } else {
+            netpulse_core::install_paths::profile_sources(root)?
+        };
+        println!("{}", serde_json::json!({"sources": sources}));
+        return Ok(());
     }
     if args.get(1).is_some_and(|v|v=="--installer-cache") {
         if args.len()!=4{return Err(Error::new("InstallArguments","installer-cache","Expected installation directory and running installer"));}
@@ -88,6 +95,12 @@ fn run() -> Result<()> {
     }
     if args.get(1).is_some_and(|v|v=="--resolve-data") {
         let exe=std::env::current_exe().map_err(|e|Error::io("layout",e))?;
+        let root = exe.parent().unwrap();
+        if netpulse_core::layout::is_portable(root) {
+            let profile = netpulse_core::layout::resolve_profile(root, None)?;
+            println!("{}", serde_json::json!({"directory": profile}));
+            return Ok(());
+        }
         let sources=if args.iter().any(|a|a=="--isolated") {std::env::var_os("LOCALAPPDATA").map(|p|vec![PathBuf::from(p).join("NetPulseQt")]).unwrap_or_default()} else {netpulse_core::install_paths::profile_sources(exe.parent().unwrap())?};
         let legacy=sources.into_iter().find(|p|p.join("netpulse.db").is_file());
         let profile=netpulse_core::layout::resolve_profile(exe.parent().unwrap(),legacy.as_deref())?;
